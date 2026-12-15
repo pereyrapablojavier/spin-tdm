@@ -1,4 +1,4 @@
-/* SPIN Tenis de Mesa — sitio estático. Datos: data/club.json y data/players/<id>.json */
+/* Sitio de un club de tenis de mesa (el mismo para todos los clubes). Lo propio de cada club llega en data/club.json -> cfg / sitio. */
 (() => {
   "use strict";
   const $app = document.getElementById("app");
@@ -11,6 +11,7 @@
   
   // ---------- helpers
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const na = (v) => (v == null || v === "" ? "n/a" : v); // valor que puede faltar: se muestra "n/a" y nunca "null"
   const fmt = (n) => (n == null || n === "" ? "–" : Number(n).toLocaleString("es-AR"));
   const pct = (g, p) => (p ? Math.round((100 * g) / p) : null);
   const fdate = (d) => { if (!d) return "–"; const [y, m, dd] = d.split("-"); return `${dd}/${m}/${y}`; };
@@ -18,6 +19,33 @@
   const initials = (n) => { const [s, g] = String(n).split(","); return ((g || "").trim()[0] || "") + (s.trim()[0] || ""); };
   const catBadge = (c) => (c ? `<span class="badge c${esc(c)}">${esc(c)}</span>` : "");
   const signed = (v) => (v == null ? "–" : v > 0 ? `<span class="up">+${v}</span>` : v < 0 ? `<span class="down">${v}</span>` : "0");
+  // Ayuda: "ⓘ" que explica un número. Pasa el mouse, o tocalo en el celular. (info(texto))
+  const info = (txt) => `<span class="info" tabindex="0" role="button" aria-label="${esc(txt)}" data-tip="${esc(txt)}">i</span>`;
+  const PTS = "Puntos de rating TMT (un sistema tipo Elo: se gana más al vencer a rivales de mayor rating y se pierde más al caer con uno de menor rating).";
+  (() => {
+    let tip = null, cur = null, t0 = 0;
+    const hide = () => { if (tip) tip.style.display = "none"; cur = null; };
+    const show = (el) => {
+      if (!tip) { tip = document.createElement("div"); tip.className = "tipbox"; tip.setAttribute("role", "tooltip"); document.body.appendChild(tip); }
+      tip.textContent = el.dataset.tip; tip.style.display = "block"; cur = el; t0 = Date.now();
+      const r = el.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+      let x = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), innerWidth - w - 8);
+      let y = r.top - h - 8; if (y < 8) y = r.bottom + 8;
+      tip.style.left = x + "px"; tip.style.top = y + "px";
+    };
+    document.addEventListener("click", (e) => {
+      const el = e.target.closest && e.target.closest(".info");
+      if (!el) return hide();
+      e.preventDefault(); e.stopPropagation(); // dentro de un encabezado ordenable, no ordena
+      if (cur === el && Date.now() - t0 > 400) hide(); else show(el); // en el celular el toque dispara primero 'mouseover': no lo cierres enseguida
+    }, true);
+    document.addEventListener("pointerover", (e) => { if (e.pointerType !== "mouse") return; const el = e.target.closest && e.target.closest(".info"); if (el && el !== cur) show(el); }); // el hover es solo del mouse; en el celular se toca
+    document.addEventListener("pointerout", (e) => { if (e.pointerType === "mouse" && e.target.closest && e.target.closest(".info") && !(e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest(".info"))) hide(); });
+    document.addEventListener("focusin", (e) => { const el = e.target.closest && e.target.closest(".info"); if (el) show(el); });
+    document.addEventListener("focusout", hide);
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") hide(); });
+    addEventListener("scroll", hide, true); addEventListener("hashchange", hide);
+  })();
   const form = (f) => `<span class="form">${(f || []).map((x) => `<i class="${x}">${x}</i>`).join("")}</span>`;
   const plink = (id, name) => `<a class="pname" href="#/jugador/${esc(id)}">${esc(name)}</a>`;
   const srcBadges = (src) => (src || []).map((s) => `<span class="badge src ${s}">${s === "tmt" ? "TMT" : "FETEMBA"}</span>`).join(" ");
@@ -25,16 +53,42 @@
   const getJSON = async (u) => { if (cache[u]) return cache[u]; const r = await fetch(u); if (!r.ok) throw new Error(u); return (cache[u] = await r.json()); };
   const player = async (id) => { const all = await getJSON("data/players.json"); if (!all[id]) throw new Error(id); return all[id]; };
   const byId = (id) => CLUB.players.find((p) => p.id === id);
+  // datos del club (clubes/<slug>/club.json) y del sitio (config/sitio.json)
+  const K = () => (CLUB && CLUB.cfg) || {};
+  const sedesTxt = () => { const n = (CLUB.sedes || []).map((s) => s.nombre); return n.length > 1 ? n.slice(0, -1).join(", ") + " y " + n[n.length - 1] : n[0] || ""; };
+  let equipoRe = null;
+  const esMiEquipo = (n) => { try { equipoRe = equipoRe || new RegExp(K().equipos || "^$", "i"); } catch (e) { equipoRe = /^$/; } return equipoRe.test(String(n || "").trim()); };
   // ----- favoritos: quedan guardados solo en este dispositivo (localStorage)
   const store = {
     get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* sin almacenamiento */ } },
   };
   const favs = {
-    list: () => (store.get("spin.favs", []) || []).filter((id) => typeof id === "string"),
+    list() {
+      // favoritos guardados con la clave vieja del sitio de un solo club (club.json -> favoritos_clave_vieja)
+      // (también si la clave nueva quedó guardada vacía: pasa si se entró al sitio nuevo antes de marcar favoritos en el viejo)
+      const aca = store.get(K().slug + ".favs", null);
+      if ((!Array.isArray(aca) || !aca.length) && K().favoritos_clave_vieja) {
+        const viejos = (store.get(K().favoritos_clave_vieja, []) || []).filter((id) => typeof id === "string");
+        if (viejos.length) { store.set(K().slug + ".favs", viejos); return viejos; }
+      }
+      return (Array.isArray(aca) ? aca : []).filter((id) => typeof id === "string");
+    },
     has: (id) => favs.list().includes(id),
-    toggle(id) { const l = favs.list(); const i = l.indexOf(id); if (i >= 0) l.splice(i, 1); else l.push(id); store.set("spin.favs", l); return i < 0; },
+    toggle(id) { const l = favs.list(); const i = l.indexOf(id); if (i >= 0) l.splice(i, 1); else l.push(id); store.set(K().slug + ".favs", l); return i < 0; },
   };
+  // Red de seguridad: si algún dato falta y se escapa un "null", "undefined" o "NaN" a la pantalla, se muestra "n/a".
+  (() => {
+    const RX = /\b(null|undefined|NaN)\b/;
+    const limpiar = () => {
+      const w = document.createTreeWalker($app, NodeFilter.SHOW_TEXT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) if (RX.test(n.nodeValue)) n.nodeValue = n.nodeValue.replace(/\b(null|undefined|NaN)\b/g, "n/a");
+    };
+    let t = 0;
+    new MutationObserver(() => { cancelAnimationFrame(t); t = requestAnimationFrame(limpiar); }).observe($app, { childList: true, subtree: true, characterData: true });
+  })();
+  // pide al navegador que no borre los datos del sitio (favoritos) cuando le falta espacio
+  try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* no pasa nada */ }
   // ícono de Instagram (línea simple; toma el color del texto)
   const IG_ICON = `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor" stroke="none"/></svg>`;
   const favLabel = (on) => (on ? "★ En Favoritos" : "☆ Agregar a Favoritos");
@@ -101,6 +155,24 @@
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img">${axes(ticks, y, labels.map(String), x)}${bars}</svg>${legend}`;
   }
 
+  // barras agrupadas (una por serie y categoría, lado a lado) con el valor arriba de cada barra
+  function barChartGrupo(el, labels, series) {
+    if (!el || !labels.length) return;
+    const ticks = niceTicks(0, Math.max(...series.flatMap((s) => s.data), 1), 4);
+    const y1 = ticks[ticks.length - 1];
+    const bw = (W - PL - PR) / labels.length, gw = bw * 0.78 / series.length;
+    const x = (i) => PL + bw * (i + 0.5);
+    const y = (v) => PT + (1 - v / y1) * (H - PT - PB);
+    let bars = "";
+    labels.forEach((l, i) => series.forEach((s, k) => {
+      const v = s.data[i] || 0, bx = x(i) - (gw * series.length) / 2 + gw * k;
+      bars += `<rect x="${bx + 1}" y="${y(v)}" width="${gw - 2}" height="${Math.max(0, y(0) - y(v))}" rx="3" fill="${s.color}"><title>${esc(l)} · ${esc(s.label)}: ${v}</title></rect>`
+        + `<text x="${bx + gw / 2}" y="${y(v) - 4}" text-anchor="middle" font-size="${series.length > 1 ? 10.5 : 12}" font-weight="700" fill="${css("--tinta")}">${v}</text>`;
+    }));
+    const legend = `<div class="legend">${series.map((s) => `<span><i style="background:${s.color}"></i>${esc(s.label)}</span>`).join("")}</div>`;
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img">${axes(ticks, y, labels.map(String), x)}${bars}</svg>${legend}`;
+  }
+
   // ---------- views
   function viewInicio() {
     const s = CLUB.stats;
@@ -113,12 +185,12 @@
     $app.innerHTML = `
     <section class="hero">
       <div class="hero-in">
-        <img src="assets/escudo.png" alt="Escudo SPIN">
-        <div><h1>SPIN Tenis de Mesa</h1>
-        <p>Villa Crespo · Villa Pueyrredón · Saavedra — CABA. Plantel, ratings y estadísticas de todo el club en el circuito TMT y en FETEMBA.</p></div>
+        <img src="assets/escudo.png" alt="Escudo ${esc(K().corto)}">
+        <div><h1>${esc(K().nombre)}</h1>
+        <p>${K().zona ? esc(K().zona) + ". " : ""}Plantel, ratings y estadísticas de todo el club en el circuito TMT y en FETEMBA.</p></div>
       </div>
       <div class="grid tiles">
-        ${tile(fmt(s.total_players), "Jugadores", `${s.tmt_players} en TMT · ${s.fet_players} en FETEMBA`)}
+        ${tile(fmt(s.total_players), `Jugadores ${info(`Personas distintas del club: ${s.tmt_players} figuran en TMT + ${s.fet_players} en FETEMBA, contando una sola vez a quienes están en las dos fuentes (${s.tmt_players + s.fet_players - s.total_players} en ambas). Es decir ${s.tmt_players} + ${s.fet_players} − ${s.tmt_players + s.fet_players - s.total_players} = ${s.total_players}. Se considera la misma persona si coinciden apellido y primer nombre.`)}`, `${s.tmt_players} en TMT · ${s.fet_players} en FETEMBA`)}
         ${tile(CLUB.tmt_rank ? CLUB.tmt_rank + "°" : "–", "Ranking de clubes TMT", `Rating total ${fmt(s.tmt_rating_total)}`)}
         ${tile(fmt(s.tmt_rating_avg), "Rating promedio TMT", `Edad promedio ${s.avg_age ?? "–"} años`)}
         ${tile(fmt(y1.partidos), "Partidos último año", `${pct(y1.ganados, y1.partidos)}% ganados`)}
@@ -134,14 +206,16 @@
         </tbody></table></div>
       </div>
       <div class="card">
-        <h3>Plantel por categoría (TMT)</h3>
+        <div class="card-head"><h3>Plantel por categoría (TMT)${CLUB.categorias_hist ? " " + info("Compara el plantel de hoy con el de hace 1, 3, 6 o 12 meses. La categoría de cada fecha se reconstruye con el rating TMT que tenía cada jugador actual (escala: " + CLUB.categorias_hist.escala.map(([m, c]) => c + " desde " + m).join(", ") + "; 8va por debajo de 980). No incluye a los que ya se fueron del club: desde ahora se guarda una foto semanal del plantel para poder mostrarlos.") : ""}</h3>
+          ${CLUB.categorias_hist ? `<div class="tabs" id="catTabs">${[[0, "Hoy"], [1, "1 mes"], [3, "3 meses"], [6, "6 meses"], [12, "1 año"]].map(([k, l]) => `<button data-k="${k}" class="${k === 0 ? "on" : ""}">${l}</button>`).join("")}</div>` : ""}</div>
         <div id="chCats"></div>
+        <div id="catCambios"></div>
         <p class="small muted">Rating total del club: <b>${fmt(s.tmt_rating_total)}</b> · ${fmt(s.tot.partidos)} partidos y ${fmt(s.tot.p1)} títulos en la historia del circuito.</p>
       </div>
     </div>
 
     <div class="section grid g3">
-      <div class="card"><h3>📈 En racha</h3><p class="small muted">Mayor suba de rating en los últimos 20 torneos.</p>
+      <div class="card"><h3>📈 En racha ${info("El número es la suma de puntos de rating que ganó (+) o perdió (−) en sus últimos 20 torneos. " + PTS + " Solo cuentan jugadores con al menos 5 partidos en los últimos 12 meses.")}</h3><p class="small muted">Mayor suba de rating en los últimos 20 torneos.</p>
         <ul class="list">${hot.map((p) => `<li><span class="grow ellipsis">${plink(p.id, p.name)}</span>${signed(p.delta)}</li>`).join("")}</ul></div>
       <div class="card"><h3>🎯 Efectividad</h3><p class="small muted">% de partidos ganados en el último año (mín. 15).</p>
         <ul class="list">${best12.map((p) => `<li><span class="grow ellipsis">${plink(p.id, p.name)}</span><b class="num">${p.wr12}%</b></li>`).join("")}</ul></div>
@@ -150,15 +224,44 @@
     </div>
 
     <div class="section grid g2">
-      <div class="card"><div class="card-head"><h3>Últimos torneos con SPIN</h3><a href="#/torneos">Ver más →</a></div>
+      <div class="card"><div class="card-head"><h3>Últimos torneos con ${esc(K().corto)}</h3><a href="#/torneos">Ver más →</a></div>
         <ul class="list">${tours.map(tourItem).join("")}</ul></div>
-      <div class="card"><h3>⚡ Batacazos</h3><p class="small muted">Victorias ante rivales de mucho mayor rating.</p>
+      <div class="card"><h3>⚡ Batacazos ${info("El número es la diferencia de rating: cuántos puntos más tenía el rival que el jugador al empezar ese torneo. Por ejemplo +350 es haberle ganado a alguien con 350 puntos más de rating.")}</h3><p class="small muted">Victorias ante rivales de mucho mayor rating.</p>
         <ul class="list">${CLUB.upsets.slice(0, 7).map((u) => `<li><span class="grow"><div class="ellipsis">${plink(u.id, u.name)} <span class="muted">venció a</span> ${esc(u.op)} <span class="muted small">(${esc(u.oc)})</span></div>
           <div class="small muted ellipsis">${fdate(u.date)} · ${esc(u.torneo)}</div></span><span class="up num">+${u.diff}</span></li>`).join("")}</ul></div>
     </div>`;
     const cnt = CATS.map((c) => s.cats[c] || 0);
     barChart(document.getElementById("chCats"), CATS, [{ data: cnt, color: css("--celeste"), label: "Jugadores" }]);
+    const HC = CLUB.categorias_hist;
+    if (HC) {
+      const dibujar = (n) => {
+        const box = document.getElementById("catCambios");
+        document.querySelectorAll("#catTabs button").forEach((b) => b.classList.toggle("on", +b.dataset.k === n));
+        if (!n) { barChart(document.getElementById("chCats"), CATS, [{ data: cnt, color: css("--celeste"), label: "Jugadores" }]); box.innerHTML = evolucionHTML(HC); return; }
+        const c = HC.comparar[n], antes = CATS.map((k) => c.n[k] || 0), hoyT = cnt.reduce((a, b) => a + b, 0);
+        barChartGrupo(document.getElementById("chCats"), CATS, [{ data: antes, color: "#9AA7B4", label: `Hace ${n === 12 ? "1 año" : n + (n === 1 ? " mes" : " meses")} (${fdate(c.fecha)})` }, { data: cnt, color: css("--celeste"), label: "Hoy" }]);
+        const lista = (titulo, items, fila, vacio) => `<div class="cat-lista"><h4>${titulo} <span class="muted">(${items.length})</span></h4>${items.length
+          ? `<ul class="list">${items.slice(0, 8).map(fila).join("")}</ul>${items.length > 8 ? `<details><summary class="small linkish">Ver ${items.length - 8} más</summary><ul class="list">${items.slice(8).map(fila).join("")}</ul></details>` : ""}`
+          : `<p class="small muted">${vacio}</p>`}</div>`;
+        const mov = (x) => `<li><span class="grow ellipsis">${byId(x.id) ? plink(x.id, niceName(byId(x.id).name)) : esc(x.id)}</span><span class="small num">${catBadge(x.de)} → ${catBadge(x.a)} <span class="muted">${signed(x.r1 - x.r0)}</span></span></li>`;
+        const nue = (x) => `<li><span class="grow ellipsis">${byId(x.id) ? plink(x.id, niceName(byId(x.id).name)) : esc(x.id)}</span><span class="small">${catBadge(x.a)} <span class="muted">${fmt(x.r1)}</span></span></li>`;
+        box.innerHTML = `<p class="small" style="margin:10px 0 4px"><b>${hoyT}</b> jugadores hoy · <b>${c.total}</b> con rating hace ${n === 12 ? "1 año" : n + (n === 1 ? " mes" : " meses")} (<b>${signed(hoyT - c.total)}</b>).</p>
+          <div class="cat-listas">
+            ${lista("⬆️ Subieron de categoría", c.sube, mov, "Nadie subió de categoría en este período.")}
+            ${lista("⬇️ Bajaron de categoría", c.baja, mov, "Nadie bajó de categoría en este período.")}
+            ${lista("🆕 Nuevos con rating", c.nuevos, nue, "No hay jugadores nuevos con rating en este período.")}
+            ${c.foto ? lista("👋 Ya no están en el club", c.salieron, (x) => `<li><span class="grow ellipsis">${esc(niceName(x.name))}</span><span class="small">${catBadge(x.de)}</span></li>`, "Nadie se fue del club en este período.") : ""}
+          </div>
+          <p class="small muted">«Nuevos con rating»: todavía no tenían rating TMT en esa fecha (debutaron en el circuito después). ${c.foto ? "" : "Todavía no hay una foto del plantel de esa época, por eso no se puede decir quiénes se fueron del club."}</p>${evolucionHTML(HC)}`;
+      };
+      document.getElementById("catTabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) dibujar(+b.dataset.k); });
+      dibujar(0);
+    }
   }
+  // tabla "evolución mes a mes": jugadores por categoría a fin de cada mes
+  const evolucionHTML = (H) => `<details style="margin-top:10px"><summary class="small linkish">Ver evolución mes a mes</summary><div class="tbl-wrap"><table class="small"><thead><tr><th>Mes</th>${CATS.map((c) => `<th class="r">${c}</th>`).join("")}<th class="r">Total</th></tr></thead><tbody>
+    ${H.meses.slice().reverse().map((m) => `<tr><td>${m.mes === "hoy" ? "<b>Hoy</b>" : esc(m.mes.slice(5) + "/" + m.mes.slice(0, 4))}</td>${CATS.map((c) => `<td class="r num">${m.n[c] || 0}</td>`).join("")}<td class="r num"><b>${m.total}</b></td></tr>`).join("")}
+    </tbody></table></div><p class="small muted">Cantidad de jugadores (los de hoy) en cada categoría a fin de mes, según su rating de entonces. Los meses anteriores no incluyen a quienes ya se fueron del club.</p></details>`;
 
   const tourItem = (t) => `<li><span class="grow"><div class="ellipsis"><a href="${TMT}/partidos_xtorneo.asp?codigo=${esc(t.tid)}" target="_blank" rel="noopener">${esc(t.name)}</a></div>
       <div class="small muted">${fdate(t.date)} · ${t.players.length} jugador${t.players.length === 1 ? "" : "es"} · ${t.w}G–${t.l}P</div></span>
@@ -169,8 +272,8 @@
   function viewJugadores() {
     const cols = [
       ["clubPos", "#", "r"], ["name", "Jugador"], ["cat", "Cat. TMT"], ["rating", "Rating TMT", "r"], ["rankPos", "Pos. TMT", "r"],
-      ["wr", "% Gan. total", "r"], ["wr12", "% Gan. 12m", "r"], ["pj", "Partidos", "r"], ["pod", "Podios", "r"], ["delta", "Var. 20 torneos", "r"],
-      ["spark", "Tendencia", ""], ["fr", "Rating FETEMBA", "r"], ["fcat", "Cat. FET", ""], ["ultimo", "Último torneo", ""],
+      ["wr", "% Gan. total", "r"], ["wr12", "% Gan. 12m", "r"], ["pj", "Partidos", "r"], ["pod", "Podios", "r"], ["delta", `Var. 20 torneos ${info("Puntos de rating TMT que ganó (+) o perdió (−) en sus últimos 20 torneos. " + PTS)}`, "r"],
+      ["spark", `Tendencia ${info("Mini gráfico de cómo fue cambiando su rating en los últimos torneos: verde si terminó arriba de donde empezó, rojo si terminó abajo.")}`, ""], ["fr", "Rating FETEMBA", "r"], ["fcat", "Cat. FET", ""], ["ultimo", "Último torneo", ""],
     ];
     $app.innerHTML = `
       <div class="section"><h1>Jugadores</h1>
@@ -245,8 +348,9 @@
         <div class="avatar">${esc(initials(p.name))}</div>
         <div style="flex:1;min-width:220px">
           <h1 style="margin-bottom:6px">${esc(niceName(p.name))}</h1>
-          <div class="meta">${t ? catBadge(t.cat) : ""} ${f && f.cat ? `<span class="badge fet">FETEMBA ${esc(f.cat)}</span>` : ""} ${srcBadges(p.src)}
+          <div class="meta">${t ? (t.cat ? `<span class="badge c${esc(t.cat)}">${esc(t.cat)} TMT</span>` : srcBadges(["tmt"])) : ""} ${f ? (f.cat ? `<span class="badge fet">${esc(String(f.cat).toLowerCase())} FETEMBA</span>` : srcBadges(["fet"])) : ""}
             ${f && f.club && !f.spin ? `<span class="small muted">· Federado por ${esc(f.club)}</span>` : ""}</div>
+          ${t || f ? `<div class="small muted codes" style="margin-top:6px">${[t ? `Código TMT: <b class="num">${esc(t.code)}</b>` : "", f ? `ID FETEMBA: <b class="num">${esc(f.id)}</b>` : ""].filter(Boolean).join(" · ")}</div>` : ""}
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           ${t ? `<a class="btn ghost" target="_blank" rel="noopener" href="${TMT}/jugadores_ficha.asp?codigo=${esc(t.code)}">Ficha TMT ↗</a>` : ""}
@@ -259,8 +363,8 @@
 
     <div class="grid tiles section">
       ${t ? tile(fmt(t.rating), "Rating TMT", t.rankPos ? `Puesto ${fmt(t.rankPos)} del ranking` : "") : ""}
-      ${t ? tile(`${t.clubPos}°`, "Posición en SPIN", `de ${CLUB.stats.tmt_players} jugadores`) : ""}
-      ${t ? tile(signed(t.recent.delta), "Variación", "últimos 20 torneos") : ""}
+      ${t ? tile(`${t.clubPos}°`, `Posición en ${esc(K().corto)}`, `de ${CLUB.stats.tmt_players} jugadores`) : ""}
+      ${t ? tile(signed(t.recent.delta), `Variación ${info("Puntos de rating TMT que ganó (+) o perdió (−) sumando sus últimos 20 torneos. " + PTS)}`, "últimos 20 torneos") : ""}
       ${f ? tile(fmt(f.rating), "Rating FETEMBA", f.pos ? `Puesto ${fmt(f.pos)} · ${esc(f.cat || "")}` : "") : ""}
       ${f && f.res ? tile(fmt(f.res.mejor_puntos), "Mejor rating FETEMBA", f.res.mejor_puntos_fecha ? fdate(f.res.mejor_puntos_fecha) : "") : ""}
       ${f && f.res ? tile(f.res.mejor_posicion ? f.res.mejor_posicion + "°" : "–", "Mejor puesto FETEMBA") : ""}
@@ -287,12 +391,13 @@
           <dt>Sets</dt><dd>${t.recent.sets_w} – ${t.recent.sets_l}</dd>
           <dt>Partidos a 5 sets</dt><dd>${t.recent.dec_w}G – ${t.recent.dec_l}P</dd>
         </dl></div>
-      <div class="card"><h3>Mejores victorias</h3>
+      <div class="card"><h3>Mejores victorias ${info("Sus victorias ante los rivales de mayor rating. El +número es la diferencia de rating: cuántos puntos más tenía el rival que este jugador al empezar el torneo. A la derecha del nombre figura el rating del rival.")}</h3>
         <ul class="list">${t.upsets.length ? t.upsets.map((u) => `<li><span class="grow"><div class="ellipsis">${esc(u.op)} <span class="muted small">(${esc(u.oc)}) · ${fmt(u.or)}</span></div><div class="small muted ellipsis">${fdate(u.date)} · ${esc(u.res)}</div></span>${u.diff > 0 ? `<span class="up num">+${u.diff}</span>` : ""}</li>`).join("") : `<li class="muted">Sin datos</li>`}</ul></div>
       <div class="card"><h3>Material</h3>
         <dl class="kv"><dt>Madera</dt><dd>${esc(eq.madera) || "–"}</dd><dt>Goma drive</dt><dd>${esc(eq.drive) || "–"}</dd><dt>Goma revés</dt><dd>${esc(eq.reves) || "–"}</dd><dt>Mano hábil</dt><dd>${esc(eq.mano) || "–"}</dd></dl></div>
     </div>
     <div class="section"><h2>Últimos torneos (TMT)</h2>
+      <p class="small muted">A la derecha de cada torneo: puntos de rating que ganó (+) o perdió (−) en ese torneo. Dentro de cada torneo, a la derecha de cada partido: los puntos que ese partido sumó o restó. ${info(PTS)}</p>
       ${t.tours.map((x, i) => `<details class="tour" ${i === 0 ? "open" : ""}><summary>
         <span class="num muted small" style="width:78px">${fdate(x.date)}</span><span class="t">${esc(x.name)}</span>
         <span class="small">${x.w}G–${x.l}P</span><span class="num">${signed(x.var)}</span></summary>
@@ -341,7 +446,7 @@
       e.currentTarget.textContent = favLabel(on); e.currentTarget.classList.toggle("on", on);
     });
     const pfc = document.getElementById("pfChips");
-    pfc && pfc.addEventListener("click", (e) => { const b = e.target.closest(".chip"); if (b) { store.set("spin.perfilSel", b.dataset.id); viewPerfil(); } });
+    pfc && pfc.addEventListener("click", (e) => { const b = e.target.closest(".chip"); if (b) { store.set(K().slug + ".perfilSel", b.dataset.id); viewPerfil(); } });
     if (f) getJSON("data/circuito.json").then((C) => {
       const box = document.getElementById("circPlayer"); if (!box) return;
       const rows = C.eventos.flatMap((e) => e.part.filter((q) => q.fid === String(f.id)).map((q) => ({ ...q, e })));
@@ -377,15 +482,15 @@
   // ----- torneos
   function viewTorneos() {
     $app.innerHTML = `<div class="section"><h1>Torneos</h1>
-      <p class="muted">Torneos recientes del circuito TMT donde jugó al menos un jugador de SPIN.</p>
+      <p class="muted">Torneos recientes del circuito TMT donde jugó al menos un jugador de ${esc(K().corto)}.</p>
       ${CLUB.tournaments.map((t, i) => `<details class="tour" ${i < 2 ? "open" : ""}><summary>
         <span class="num muted small" style="width:78px">${fdate(t.date)}</span><span class="t">${esc(t.name)}</span>
         <span class="small">${t.players.length} jug. · ${t.w}G–${t.l}P</span></summary>
-        <div class="body"><div class="tbl-wrap"><table><thead><tr><th>Jugador</th><th class="r">G</th><th class="r">P</th><th class="r">Rating</th></tr></thead><tbody>
+        <div class="body"><div class="tbl-wrap"><table><thead><tr><th>Jugador</th><th class="r">G</th><th class="r">P</th><th class="r">Rating ${info("Puntos de rating TMT que ganó (+) o perdió (−) en este torneo. " + PTS)}</th></tr></thead><tbody>
         ${t.players.map((p) => `<tr><td>${plink(p.id, p.name)}</td><td class="r num">${p.w}</td><td class="r num">${p.l}</td><td class="r num">${signed(p.var)}</td></tr>`).join("")}
         </tbody></table></div>
         <p class="small"><a href="${TMT}/partidos_xtorneo.asp?codigo=${esc(t.tid)}" target="_blank" rel="noopener">Ver resultados completos en TMT ↗</a></p></div></details>`).join("")}
-      <h2 style="margin-top:32px">Clásicos SPIN</h2><p class="muted">Partidos recientes entre jugadores del club.</p>
+      <h2 style="margin-top:32px">Clásicos ${esc(K().corto)}</h2><p class="muted">Partidos recientes entre jugadores del club.</p>
       <div class="card"><ul class="list">${CLUB.derbies.slice(0, 25).map((d) => `<li><span class="grow"><div class="ellipsis">${plink(d.wid, d.winner)} <b class="num">${esc(d.res)}</b> ${plink(d.lid, d.loser)}</div><div class="small muted ellipsis">${fdate(d.date)} · ${esc(d.torneo)}</div></span></li>`).join("")}</ul></div>
     </div>`;
   }
@@ -423,7 +528,7 @@
       ${row("Torneos (12 meses)", g(A, "tmt.y1.torneos"), g(B, "tmt.y1.torneos"))}
       ${row("Títulos TMT", g(A, "tmt.tot.p1"), g(B, "tmt.tot.p1"))}
       ${row("Podios TMT", A.tmt ? A.tmt.tot.p1 + A.tmt.tot.p2 + A.tmt.tot.p3 : null, B.tmt ? B.tmt.tot.p1 + B.tmt.tot.p2 + B.tmt.tot.p3 : null)}
-      ${row("Var. últimos 20 torneos", g(A, "tmt.recent.delta"), g(B, "tmt.recent.delta"))}
+      ${row(`Var. últimos 20 torneos ${info("Puntos de rating TMT que ganó (+) o perdió (−) sumando sus últimos 20 torneos.")}`, g(A, "tmt.recent.delta"), g(B, "tmt.recent.delta"))}
       ${row("Rating FETEMBA", g(A, "fet.rating"), g(B, "fet.rating"))}
       ${row("Puesto FETEMBA", g(A, "fet.pos"), g(B, "fet.pos"), "lo")}
       ${row("Mejor rating FETEMBA", g(A, "fet.res.mejor_puntos"), g(B, "fet.res.mejor_puntos"))}
@@ -437,11 +542,11 @@
   function viewClub() {
     const c = CLUB;
     $app.innerHTML = `<div class="section"><h1>Dónde estamos</h1>
-      <p class="muted" style="max-width:720px">SPIN Tenis de Mesa tiene sedes en distintos barrios de CABA, con clases para todos los niveles y edades, escuelita para chicos y chicas, turnos de partidos libres y torneos del circuito TMT. Está afiliado a FETEMBA.</p>
+      ${K().intro ? `<p class="muted" style="max-width:720px">${esc(K().intro)}</p>` : ""}
       <div class="grid g3 section">${c.sedes.map((s) => `<div class="card"><h3>📍 ${esc(s.nombre)}</h3><p style="margin:0"><b>${esc(s.dir)}</b><br><span class="muted">${esc(s.lugar)}</span></p><p class="small" style="margin-bottom:0">${esc(s.dias)}</p>
         <p class="small" style="margin:6px 0 0"><a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(s.dir + ", CABA, Argentina")}">Ver en el mapa ↗</a></p></div>`).join("")}</div>
       <div class="grid g2">
-        <div class="card"><h3>🕒 Horarios · Sede Villa Crespo</h3><p style="white-space:pre-line;margin:0">${esc(c.horarios || "Consultar por Instagram.")}</p>
+        <div class="card"><h3>🕒 ${esc(K().horarios_titulo || "Horarios")}</h3><p style="white-space:pre-line;margin:0">${esc(c.horarios || "Consultar por Instagram.")}</p>
           ${c.instalaciones ? `<p class="small muted">${esc(c.instalaciones)}</p>` : ""}${c.como_llegar ? `<p class="small muted">${esc(c.como_llegar)}</p>` : ""}</div>
         ${(c.horarios_sedes || []).map((h) => `<div class="card"><h3>🕒 ${esc(h.titulo)}</h3><p style="white-space:pre-line;margin:0">${esc(h.texto)}</p>${(h.notas || []).map((n) => `<p class="small muted">${esc(n)}</p>`).join("")}</div>`).join("")}
         <div class="card"><h3>👥 Entrenadores</h3><ul class="list">${c.entrenadores.map((e) => { const o = typeof e === "string" ? { nombre: e } : e; const ig = /^https:\/\//.test(o.instagram || "") ? o.instagram : "";
@@ -504,7 +609,7 @@
       document.getElementById("months").innerHTML = monthGrid(y, m, ev) + monthGrid(n.getFullYear(), n.getMonth(), ev);
     };
     $app.innerHTML = `<div class="section"><h1>Calendario</h1>
-      <p class="muted" style="max-width:720px">Torneos organizados por SPIN en el circuito TMT (Villa Crespo, Villa Pueyrredón y Saavedra): próximas fechas con horarios y, de los ya jugados, el podio de cada división.</p>
+      <p class="muted" style="max-width:720px">Torneos organizados por ${esc(K().corto)} en el circuito TMT${sedesTxt() ? ` (${esc(sedesTxt())})` : ""}: próximas fechas con horarios y, de los ya jugados, el podio de cada división.</p>
       <div class="grid g2 section">
         <div class="card">
           <div class="card-head"><h3>📅 Próximos torneos</h3><a class="small" target="_blank" rel="noopener" href="${TMT}/calendario.asp">Calendario TMT ↗</a></div>
@@ -512,13 +617,13 @@
             <div class="fecha"><b>${x ? x.getDate() : "?"}</b><span>${x ? MESES[x.getMonth()].slice(0, 3) : ""}</span></div>
             <div class="grow"><div class="pname">${esc(u.name)}</div>
               <div class="small muted">${longDate(u.date)} · 📍 ${esc(u.lugar || u.sede || "")}${u.dir ? ` — ${esc(u.dir)}` : ""}</div>
-              ${u.divs.length ? `<div class="chips" style="margin-top:8px">${u.divs.map((d) => `<span class="badge c${esc(d.div)}" title="${esc(d.formato)} · ${d.mesas} mesas">${esc(d.div)} · ${esc(d.hora)} hs · ${d.cupos} cupos</span>`).join("")}</div>` : ""}
+              ${u.divs.length ? `<div class="chips" style="margin-top:8px">${u.divs.map((d) => `<span class="badge c${esc(d.div)}" title="${esc(d.formato)} · ${na(d.mesas)} mesas">${esc(d.div)} · ${esc(d.hora)} hs · ${na(d.cupos)} cupos</span>`).join("")}</div>` : ""}
               ${u.precio.length ? `<div class="small muted" style="margin-top:6px">💲 ${u.precio.map(esc).join(" · ")}</div>` : ""}
               <div class="small" style="margin-top:8px;display:flex;gap:12px;flex-wrap:wrap">
                 <a target="_blank" rel="noopener" href="${TMT}/jugadores_inscripciones.asp?torneo_cod=${esc(u.code)}">✍️ Inscribirme</a>
                 <a target="_blank" rel="noopener" href="${TMT}/torneos_ampliar.asp?codigo=${esc(u.code)}">Ver en TMT ↗</a>
                 ${u.date ? `<a target="_blank" rel="noopener" href="${gcal(u)}">➕ Agregar a mi calendario</a>` : ""}</div>
-            </div></div>`; }).join("") : `<p class="muted">No hay torneos del club anunciados por ahora. Revisá más adelante o seguí a <a href="${CLUB.instagram}" target="_blank" rel="noopener">@spintdmarg</a>.</p>`}
+            </div></div>`; }).join("") : `<p class="muted">No hay torneos del club anunciados por ahora. Revisá más adelante o seguí a <a href="${CLUB.instagram}" target="_blank" rel="noopener">${esc(K().instagram_usuario || "Instagram")}</a>.</p>`}
         </div>
         <div class="card">
           <div class="card-head"><h3>🗓️ Fechas</h3><div class="tabs"><button id="mPrev">‹</button><button id="mNext">›</button></div></div>
@@ -527,7 +632,7 @@
         </div>
       </div>
 
-      ${C.ranking.length ? `<div class="card section"><h3>🏆 Medallero SPIN en torneos del club</h3><p class="small muted">Podios de jugadores de SPIN en los torneos organizados por el club (3° incluye a ambos semifinalistas).</p>
+      ${C.ranking.length ? `<div class="card section"><h3>🏆 Medallero ${esc(K().corto)} en torneos del club</h3><p class="small muted">Podios de jugadores de ${esc(K().corto)} en los torneos organizados por el club (3° incluye a ambos semifinalistas).</p>
         <div class="tbl-wrap"><table><thead><tr><th>Jugador</th><th class="r">🥇</th><th class="r">🥈</th><th class="r">🥉</th><th class="r">Total</th></tr></thead><tbody>
         ${C.ranking.slice(0, 10).map((r) => `<tr><td>${plink(r.id, r.name)}</td><td class="r num"><b>${r.p1}</b></td><td class="r num">${r.p2}</td><td class="r num">${r.p3}</td><td class="r num">${r.total}</td></tr>`).join("")}
         </tbody></table></div></div>` : ""}
@@ -558,7 +663,7 @@
         const spinWins = p.divs.filter((d) => d.podio[0] && d.podio[0].spin).length;
         return `<details class="tour" id="t${esc(p.code)}" ${i < 2 ? "open" : ""}><summary>
           <span class="num muted small" style="width:78px">${fdate(p.date)}</span><span class="t">${esc(p.name)}</span>
-          <span class="small muted">📍 ${esc(p.sede || "")}</span>${spinWins ? `<span class="badge">🏆 ${spinWins} SPIN</span>` : ""}</summary>
+          <span class="small muted">📍 ${esc(p.sede || "")}</span>${spinWins ? `<span class="badge">🏆 ${spinWins} ${esc(K().corto)}</span>` : ""}</summary>
           <div class="body"><div class="grid podios">${p.divs.map((d) => `<div class="pcard"><div class="card-head"><b>${esc(d.div)}</b><span class="small muted">Final ${esc(d.res || "")}</span></div>${podioHTML(d.podio)}</div>`).join("") || `<p class="muted small">Sin resultados cargados.</p>`}</div>
           <p class="small" style="margin:10px 0 0"><a target="_blank" rel="noopener" href="${TMT}/partidos_xtorneo.asp?codigo=${esc(p.code)}">Ver todos los partidos en TMT ↗</a></p></div></details>`;
       }).join("") + (list.length > shown.length ? `<p class="small muted">Mostrando los últimos ${shown.length} de ${list.length}. Filtrá por año o sede para ver más.</p>` : "") : `<p class="muted">No hay torneos con esos filtros.</p>`;
@@ -596,8 +701,8 @@
     if (!eqState.camp || !camps.some(([k]) => k === eqState.camp)) eqState.camp = camps.length ? camps[0][0] : null;
     const prox = E.proximos.filter((u) => u.tipo === tipo);
     const title = tipo === "liga" ? "Liga de Equipos" : "Copa de Clubes";
-    const intro = tipo === "liga" ? "Los equipos de SPIN en la Liga de Equipos de FETEMBA: posiciones por división, resultados de cada fecha y quién jugó cada partido."
-      : "SPIN en la Copa de Clubes de FETEMBA: tabla de su zona, resultados de cada encuentro y el detalle de cada partido.";
+    const intro = tipo === "liga" ? `Los equipos de ${esc(K().corto)} en la Liga de Equipos de FETEMBA: posiciones por división, resultados de cada fecha y quién jugó cada partido.`
+      : `${esc(K().corto)} en la Copa de Clubes de FETEMBA: tabla de su zona, resultados de cada encuentro y el detalle de cada partido.`;
     const proxHTML = (list) => list.length ? `<div class="card section"><h3>📅 Próximos partidos</h3>${list.map((u) => { const x = u.fecha ? pd(u.fecha) : null; return `<div class="evento">
         <div class="fecha"><b>${x ? x.getDate() : "?"}</b><span>${x ? MESES[x.getMonth()].slice(0, 3) : ""}</span></div>
         <div class="grow"><div class="pname">${u.local ? `${esc(u.spin)} <span class="muted">vs</span> ${esc(u.rival)}` : `${esc(u.rival)} <span class="muted">vs</span> ${esc(u.spin)}`}</div>
@@ -624,7 +729,7 @@
       const lideres = comps.filter((c) => c.pos === 1).length;
       document.getElementById("eqBody").innerHTML = `
         <div class="grid tiles section">
-          ${tile(teams, tipo === "liga" ? (eqState.cat ? `Equipos en ${catShort(eqState.cat)}` : "Equipos de SPIN") : "Participaciones")}
+          ${tile(teams, tipo === "liga" ? (eqState.cat ? `Equipos en ${catShort(eqState.cat)}` : `Equipos de ${esc(K().corto)}`) : "Participaciones")}
           ${tile(`${tw}-${tl}`, "Encuentros G-P", `${pct(tw, tw + tl) ?? "–"}% ganados`)}
           ${tile(lideres, "Zonas lideradas", "1° en la tabla")}
           ${tile(jug.length, "Jugadores que sumaron")}
@@ -633,13 +738,13 @@
           const key = c.camp + "-" + i;
           return `<div class="card eqcard"><div class="card-head"><div><h3 style="margin:0">${esc(c.team)}</h3>
             <div class="small muted">${esc(c.cat)}${c.fase ? " · " + esc(c.fase) : ""}${c.zona ? " · " + esc(c.zona) : ""}</div></div>
-            ${c.pos ? `<div class="pos ${c.pos === 1 ? "p1" : ""}"><b>${c.pos}°</b><span>de ${c.n}</span></div>` : `<span class="badge">Play Off</span>`}</div>
+            ${c.pos ? `<div class="pos ${c.pos === 1 ? "p1" : ""}"><b>${c.pos}°</b><span>de ${na(c.n)}</span></div>` : `<span class="badge">Play Off</span>`}</div>
             <div class="small" style="margin:8px 0">${c.pts != null ? `<b>${c.pts}</b> pts · ` : ""}${c.pg}G · ${c.pp}P</div>
             ${c.tabla.length ? `<details ${eqState.open[key + "t"] ? "open" : ""} data-k="${key}t"><summary class="small linkish">Ver tabla de posiciones</summary><div class="tbl-wrap"><table class="small"><thead><tr><th>#</th><th>Equipo</th><th class="r">Pts</th><th class="r">PJ</th><th class="r">G</th><th class="r">P</th><th class="r">Dif</th></tr></thead><tbody>
-              ${c.tabla.map((r) => `<tr class="${/^spin tdm/i.test(r.club) ? "spinrow" : ""}"><td class="num">${r.pos}</td><td>${esc(r.club)}</td><td class="r num"><b>${r.pts}</b></td><td class="r num">${r.pj}</td><td class="r num">${r.pg}</td><td class="r num">${r.pp}</td><td class="r num">${signed(r.dif)}</td></tr>`).join("")}
+              ${c.tabla.map((r) => `<tr class="${esMiEquipo(r.club) ? "spinrow" : ""}"><td class="num">${na(r.pos)}</td><td>${esc(r.club)}</td><td class="r num"><b>${na(r.pts)}</b></td><td class="r num">${na(r.pj)}</td><td class="r num">${na(r.pg)}</td><td class="r num">${na(r.pp)}</td><td class="r num">${signed(r.dif)}</td></tr>`).join("")}
             </tbody></table></div></details>` : ""}
             <div style="margin-top:8px">${c.encuentros.map(encuentroHTML).join("")}</div></div>`; }).join("")}</div>
-        ${jug.length ? `<div class="card section"><h3>👥 Jugadores de SPIN</h3><p class="small muted">Partidos individuales y de dobles en ${esc(camps.find(([k]) => k === eqState.camp)?.[1] || "")}${eqState.cat ? " · " + esc(eqState.cat) : ""}.</p>
+        ${jug.length ? `<div class="card section"><h3>👥 Jugadores de ${esc(K().corto)}</h3><p class="small muted">Partidos individuales y de dobles en ${esc(camps.find(([k]) => k === eqState.camp)?.[1] || "")}${eqState.cat ? " · " + esc(eqState.cat) : ""}.</p>
           <div class="tbl-wrap"><table><thead><tr><th>Jugador</th><th class="r">Singles</th><th class="r">Dobles</th><th class="r">Total</th><th class="r">%</th><th class="r">Encuentros</th></tr></thead><tbody>
           ${jug.map((j) => `<tr><td>${j.id ? plink(j.id, j.name) : esc(j.name)}</td><td class="r num">${j.s_w}-${j.s_l}</td><td class="r num">${j.d_w}-${j.d_l}</td><td class="r num"><b>${j.w}-${j.l}</b></td><td class="r num">${pct(j.w, j.w + j.l) ?? "–"}%</td><td class="r num">${j.enc}</td></tr>`).join("")}
           </tbody></table></div></div>` : ""}`;
@@ -656,7 +761,7 @@
     const cc = document.getElementById("eqCamps");
     cc && cc.addEventListener("click", (e) => { const b = e.target.closest(".chip"); if (b) { eqState.camp = +b.dataset.c; draw(); } });
     document.getElementById("eqCats").addEventListener("click", (e) => { const b = e.target.closest(".chip"); if (b) { eqState.cat = b.dataset.cat; draw(); } });
-    if (!all.length) { document.getElementById("eqProx").innerHTML = proxHTML(prox); document.getElementById("eqBody").innerHTML = `<p class="muted">SPIN no tiene equipos cargados en esta competencia.</p>`; return; }
+    if (!all.length) { document.getElementById("eqProx").innerHTML = proxHTML(prox); document.getElementById("eqBody").innerHTML = `<p class="muted">${esc(K().corto)} no tiene equipos cargados en esta competencia.</p>`; return; }
     draw();
   }
 
@@ -674,6 +779,32 @@
   const circCats = (q) => q.cats.map(([id, n]) => `<a href="${FET_URL}/historial/categorias/${id}" target="_blank" rel="noopener">${esc(n)}</a>`).join(" · ");
   const circRow = (head, q, extra = "") => `<li><span class="grow"><div>${head}</div><div class="small muted">${extra}${circCats(q)} · <span class="num">${q.g}-${q.p}</span></div></span><span class="small cres">${circRes(q)}</span></li>`;
   const circBadge = (t) => `<span class="badge ${t === "GS" ? "gs" : "ss"}">${CIRC[t]}</span>`;
+  // próximos torneos individuales de FETEMBA (lista general: Súper Series, Grand Slam, Abierto de la República, etc.)
+  const hoyAR = () => new Date().toLocaleDateString("sv-SE", { timeZone: "America/Argentina/Buenos_Aires" });
+  const dm = (iso) => { const [, m, d] = String(iso).slice(0, 10).split("-"); return `${+d}/${+m}`; };
+  const tipoTorneo = (n) => (/grand\s*slam|gslam/i.test(n) ? "GS" : /s[uú]per\s*serie/i.test(n) ? "SS" : "");
+  const rangoFechas = (a, b) => {
+    if (!a) return "Fecha a confirmar";
+    const x = pd(a.slice(0, 10)), y = pd((b || a).slice(0, 10));
+    if (+x === +y) return `${DIAS[x.getDay()]} ${x.getDate()} de ${MESES[x.getMonth()]}`;
+    return x.getMonth() === y.getMonth() ? `${x.getDate()} al ${y.getDate()} de ${MESES[y.getMonth()]}` : `${x.getDate()} de ${MESES[x.getMonth()]} al ${y.getDate()} de ${MESES[y.getMonth()]}`;
+  };
+  const inscripcion = (t) => {
+    if (t.estado !== "ABIERTO") return `<span class="badge">Inscripción cerrada</span>`;
+    if (t.apertura && t.apertura.slice(0, 10) > hoyAR()) return `<span class="badge">Inscripción desde el ${dm(t.apertura)}</span>`;
+    return `<span class="badge ok">Inscripción abierta</span>${t.cierre ? ` <span class="muted">cierra el ${dm(t.cierre)} a las ${t.cierre.slice(11, 16)}</span>` : ""}`;
+  };
+  const proximosTorneosHTML = (C) => {
+    const hoy = hoyAR();
+    const lista = ((C.proximos && C.proximos.torneos) || []).filter((t) => (t.fecha_hasta || t.fecha_desde || "9999").slice(0, 10) >= hoy);
+    return `<div class="card section"><h3>📅 Próximos torneos de FETEMBA</h3>${lista.length ? `<ul class="list">${lista.map((t) => `<li><span class="grow">
+        <div>${tipoTorneo(t.nombre) ? circBadge(tipoTorneo(t.nombre)) + " " : ""}<b>${esc(t.nombre)}</b></div>
+        <div class="small muted">${esc(rangoFechas(t.fecha_desde, t.fecha_hasta))}${t.sede ? " · " + esc(t.sede) : ""}</div>
+        <div class="small" style="margin-top:6px;line-height:1.9">${inscripcion(t)}${t.arancel ? ` <span class="muted">· $${fmt(t.arancel)}</span>` : ""}</div>
+        <div class="small" style="margin-top:4px"><a href="${FET_URL}/torneos/${encodeURIComponent(t.codigo)}" target="_blank" rel="noopener">Ver en FETEMBA ↗</a></div></span></li>`).join("")}</ul>`
+      : `<p class="muted" style="margin:0">No hay torneos anunciados por ahora. Mirá <a href="${FET_URL}/torneos" target="_blank" rel="noopener">FETEMBA ↗</a>.</p>`}</div>`;
+  };
+
   async function viewCircuito() {
     $app.innerHTML = `<div class="loading">Cargando…</div>`;
     let C;
@@ -681,11 +812,13 @@
     const years = [...new Set(C.eventos.map((e) => e.f.slice(0, 4)))].sort().reverse();
     if (!years.includes(circState.year)) circState.year = years[0] || null;
     $app.innerHTML = `<div class="section"><h1>Grand Slam y Super Series</h1>
-      <p class="muted" style="max-width:720px">Los torneos individuales de FETEMBA: los <b>Grand Slam</b> y las <b>Super Series</b>. Acá están los jugadores del plantel de SPIN en cada torneo: categoría, partidos y hasta dónde llegaron.</p>
+      <p class="muted" style="max-width:720px">Los torneos individuales de FETEMBA: los <b>Grand Slam</b> y las <b>Super Series</b>. Acá están los jugadores del plantel de ${esc(K().corto)} en cada torneo: categoría, partidos y hasta dónde llegaron.</p>
+      ${proximosTorneosHTML(C)}
+      <h2 style="margin-top:28px">Resultados de ${esc(K().corto)}</h2>
       <div class="filters"><select id="ciY">${years.map((y) => `<option>${y}</option>`).join("")}<option value="">Todos los años</option></select></div>
       <div class="chips" id="ciT" style="margin-top:10px">${[["", "Todos"], ["GS", "Grand Slam"], ["SS", "Super Series"]].map(([k, n]) => `<button class="chip" data-t="${k}">${n}</button>`).join("")}</div>
       <div id="ciBody"></div>
-      <p class="small muted" style="margin-top:16px">Fuente: <a href="${FET_URL}/historial" target="_blank" rel="noopener">FETEMBA · Historial ↗</a>. Se muestra el plantel actual de SPIN, también en torneos en los que jugaban por otro club. Llave A: cuadro principal; consuelo: llave B; Zona: no pasó la zona de grupos.</p></div>`;
+      <p class="small muted" style="margin-top:16px">Fuente: <a href="${FET_URL}/historial" target="_blank" rel="noopener">FETEMBA · Historial ↗</a>. Se muestra el plantel actual de ${esc(K().corto)}, también en torneos en los que jugaban por otro club. Llave A: cuadro principal; consuelo: llave B; Zona: no pasó la zona de grupos.</p></div>`;
     const draw = () => {
       document.querySelectorAll("#ciT .chip").forEach((c) => c.classList.toggle("on", c.dataset.t === circState.tipo));
       const evs = C.eventos.filter((e) => (!circState.year || e.f.startsWith(circState.year)) && (!circState.tipo || e.tipo === circState.tipo));
@@ -697,21 +830,21 @@
         if (podio(q)) { j.pod++; if (q.pu === 1) j.tit++; } if (q.ll === "A" && q.pu && (j.best == null || q.pu < j.best)) j.best = q.pu; });
       const jug = Object.values(js).sort((a, b) => b.tit - a.tit || b.pod - a.pod || b.n - a.n || b.g - a.g);
       const who = (q) => (q.id ? plink(q.id, niceName(q.name)) : esc(niceName(q.name)));
-      document.getElementById("ciBody").innerHTML = !evs.length ? `<p class="muted section">No hay jugadores de SPIN en estos torneos.</p>` : `
+      document.getElementById("ciBody").innerHTML = !evs.length ? `<p class="muted section">No hay jugadores de ${esc(K().corto)} en estos torneos.</p>` : `
         <div class="grid tiles section">
-          ${tile(evs.length, "Torneos con SPIN", `${evs.filter((e) => e.tipo === "GS").length} GS · ${evs.filter((e) => e.tipo === "SS").length} SS`)}
+          ${tile(evs.length, `Torneos con ${esc(K().corto)}`, `${evs.filter((e) => e.tipo === "GS").length} GS · ${evs.filter((e) => e.tipo === "SS").length} SS`)}
           ${tile(parts.length, "Participaciones", `${jug.length} jugadores`)}
           ${tile(`${g}-${l}`, "Partidos G-P", `${pct(g, g + l) ?? "–"}% ganados`)}
           ${tile(pods.length, "Podios", `${tit} ${tit === 1 ? "título" : "títulos"}`)}
         </div>
         ${pods.length ? `<div class="card section"><h3>🏅 Podios</h3><ul class="list">${pods.map((q) => `<li><span class="medal">${medal(q.pu)}</span><span class="grow"><div class="ellipsis">${who(q)} · ${circCats(q)}</div><div class="small muted">${fdate(q.e.f)} · ${esc(q.e.ev)} · ${CIRC[q.e.tipo]}</div></span></li>`).join("")}</ul></div>` : ""}
-        <div class="card section"><h3>👥 Jugadores de SPIN</h3><div class="tbl-wrap"><table class="ctbl"><thead><tr><th>Jugador</th><th class="r">Torneos</th><th class="r">G-P</th><th>Mejor</th></tr></thead><tbody>
+        <div class="card section"><h3>👥 Jugadores de ${esc(K().corto)}</h3><div class="tbl-wrap"><table class="ctbl"><thead><tr><th>Jugador</th><th class="r">Torneos</th><th class="r">G-P</th><th>Mejor</th></tr></thead><tbody>
           ${jug.map((j) => `<tr><td>${who(j.q)}</td><td class="r num">${j.n}</td><td class="r num">${j.g}-${j.p}<div class="small muted">${pct(j.g, j.g + j.p) ?? "–"}%</div></td><td class="small">${j.best ? `${medal(j.best)} ${RONDA[j.best] || j.best + "°"}` : "Zona"}${j.pod > 1 ? `<div class="muted">${j.pod} podios</div>` : ""}</td></tr>`).join("")}
         </tbody></table></div></div>
         <h2 class="section">Torneos</h2>
         ${evs.map((e) => { const x = pd(e.f); const pe = e.part.filter(podio);
           return `<details class="tour circ"><summary><div class="fecha"><b>${x.getDate()}</b><span>${MESES[x.getMonth()].slice(0, 3)}${circState.year ? "" : " " + e.f.slice(2, 4)}</span></div>
-            <span class="t">${circBadge(e.tipo)} <b>${esc(e.ev)}</b><br><span class="small muted">${e.part.length} ${e.part.length === 1 ? "jugador" : "jugadores"} de SPIN${pe.length ? " · " + pe.map((q) => medal(q.pu)).join("") : ""}</span></span></summary>
+            <span class="t">${circBadge(e.tipo)} <b>${esc(e.ev)}</b><br><span class="small muted">${e.part.length} ${e.part.length === 1 ? "jugador" : "jugadores"} de ${esc(K().corto)}${pe.length ? " · " + pe.map((q) => medal(q.pu)).join("") : ""}</span></span></summary>
             <div class="body"><ul class="list">${e.part.map((q) => circRow(who(q), q)).join("")}</ul><p class="small" style="margin:8px 0 0"><a href="${FET_URL}/historial/torneos/${e.id}" target="_blank" rel="noopener">Ver el torneo completo en FETEMBA ↗</a></p></div></details>`; }).join("")}`;
     };
     const ys = document.getElementById("ciY"); ys.value = circState.year || "";
@@ -755,10 +888,243 @@
     }).catch(() => {}));
   }
 
+  // ---------- Novedades: qué les pasó a los jugadores (torneos, puntos, Liga/Copa, Grand Slam/SS, podios, ranking FETEMBA)
+  const novState = { dias: 7, desde: "", hasta: "", grupos: new Set(), q: "", orden: "pts", agr: "jug" };
+  async function viewNovedades() {
+    $app.innerHTML = `<div class="loading">Cargando novedades…</div>`;
+    let N;
+    try { N = await getJSON("data/novedades.json"); } catch (e) { $app.innerHTML = `<div class="section"><h1>Novedades</h1><p class="muted">Todavía no hay datos.</p></div>`; return; }
+    const GRUPOS = { torneo: ["🏓", "Torneos TMT"], equipos: ["🏟️", "Liga y Copa"], circ: ["⭐", "Grand Slam y SS"], podio: ["🏅", "Podios del club"], rank: ["📊", "Ranking FETEMBA"] };
+    const grupoDe = (t) => (t === "liga" || t === "copa" ? "equipos" : t === "gs" || t === "ss" ? "circ" : t);
+    const addDias = (iso, n) => { const d = pd(iso); d.setDate(d.getDate() + n); return d.toLocaleDateString("sv-SE"); };
+    const hoy = hoyAR();
+    const evs = N.eventos.filter((e) => byId(e.id));
+    const ultima = evs.length ? evs.reduce((m, e) => (e.d > m ? e.d : m), "") : null;
+    const rango = () => (novState.dias ? [addDias(hoy, -novState.dias), hoy] : [novState.desde || addDias(hoy, -7), novState.hasta || hoy]);
+    const nombre = (id) => niceName(byId(id).name);
+    const sg = (a, b) => `${a}G–${b}P`;
+    const lineaEv = (e, conJugador) => {
+      const quien = conJugador ? `${plink(e.id, nombre(e.id))} · ` : "";
+      const f = `<span class="num muted small nv-f">${dm(e.d)}</span>`;
+      const fila = (txt, der = "") => `<div class="nv-ev">${f}<span class="nv-t">${quien}${txt}</span><span class="nv-r num">${der}</span></div>`;
+      if (e.t === "torneo") return fila(`🏓 ${esc(e.n)} <span class="small muted">· ${sg(e.w, e.l)}</span>`, `<span title="Rating TMT: ${fmt(e.pre)} → ${fmt(e.post)}">${signed(e.v)}</span>`);
+      if (e.t === "liga" || e.t === "copa") {
+        const aporte = [e.s[0] + e.s[1] ? `singles ${e.s[0]}-${e.s[1]}` : "", e.dd[0] + e.dd[1] ? `dobles ${e.dd[0]}-${e.dd[1]}` : ""].filter(Boolean).join(" · ") || "sin resultado cargado";
+        return fila(`🏟️ ${esc(e.n)} <span class="small muted">· ${esc(e.eq)} ${e.loc ? "vs" : "@"} ${esc(e.r)}</span><br><span class="nv-res"><span class="wl ${e.res === "G" ? "G" : "P"}">${e.res}</span> <b class="num">${e.gf}-${e.gc}</b> <span class="small muted">· su aporte: ${aporte}</span></span>`);
+      }
+      if (e.t === "gs" || e.t === "ss") return fila(`${e.t === "gs" ? "🌟 Grand Slam" : "⭐ Super Series"}: ${esc(e.n)} <span class="small muted">· ${esc(e.cat || "")} · ${sg(e.w, e.l)}${e.pu ? " · " + (e.ll === "A" ? "" : "consuelo, ") + e.pu + "° puesto" : ""}</span>`);
+      if (e.t === "podio") return fila(`🏅 ${medal(e.pos)} ${e.pos}° en ${esc(e.div)} · ${esc(e.n)}`);
+      if (e.t === "rank") return fila(`📊 Ranking FETEMBA: <b class="num">${fmt(e.pts)}</b> pts <span class="small muted">· puesto ${fmt(e.pos)}</span>`, signed(e.v));
+      return "";
+    };
+    const draw = () => {
+      const [d0, d1] = rango();
+      document.getElementById("nvTitulo").textContent = tituloPeriodo();
+      const q = novState.q.trim().toLowerCase().normalize("NFD").replace(/\p{Diacritic}/gu, "");
+      const lista = evs.filter((e) => e.d >= d0 && e.d <= d1 && (!novState.grupos.size || novState.grupos.has(grupoDe(e.t)))
+        && (!q || (nombre(e.id) + " " + byId(e.id).name).toLowerCase().normalize("NFD").replace(/\p{Diacritic}/gu, "").includes(q)));
+      const porJ = new Map();
+      lista.forEach((e) => { const a = porJ.get(e.id) || porJ.set(e.id, { id: e.id, ev: [], pts: 0, torneos: 0, g: 0, p: 0, act: 0 }).get(e.id); a.ev.push(e); a.act++;
+        if (e.t === "torneo") { a.pts += e.v || 0; a.torneos++; a.g += e.w; a.p += e.l; } });
+      const jug = [...porJ.values()];
+      const ord = { pts: (a, b) => b.pts - a.pts || b.act - a.act, nombre: (a, b) => nombre(a.id).localeCompare(nombre(b.id)), act: (a, b) => b.act - a.act || b.pts - a.pts }[novState.orden];
+      jug.sort(ord);
+      const tors = new Set(lista.filter((e) => e.t === "torneo").map((e) => e.x)).size;
+      const encs = new Set(lista.filter((e) => e.t === "liga" || e.t === "copa").map((e) => e.x)).size;
+      const circ = new Set(lista.filter((e) => e.t === "gs" || e.t === "ss").map((e) => e.x)).size;
+      const neto = jug.reduce((s, a) => s + a.pts, 0);
+      let cuerpo;
+      if (!lista.length) {
+        cuerpo = `<div class="card section"><h3>Sin novedades en este período</h3>
+          <p class="muted">No hay nada nuevo entre el ${fdate(d0)} y el ${fdate(d1)}${novState.grupos.size || q ? " con los filtros elegidos" : ""}.${ultima ? ` La última novedad registrada es del <b>${fdate(ultima)}</b>.` : ""}</p>
+          ${ultima ? `<p><button class="btn" id="nvUlt">Ver la última semana con novedades</button></p>` : ""}</div>`;
+      } else if (novState.agr === "fecha") {
+        const dias = [...new Set(lista.map((e) => e.d))].sort().reverse();
+        cuerpo = dias.map((d) => `<div class="card section nv-card"><h3>${esc(longDate(d))}</h3>${lista.filter((e) => e.d === d).sort((a, b) => nombre(a.id).localeCompare(nombre(b.id))).map((e) => lineaEv(e, true)).join("")}</div>`).join("");
+      } else {
+        cuerpo = jug.map((a) => { const j = byId(a.id); return `<div class="card section nv-card"><div class="card-head"><div>
+            <h3 style="margin:0">${plink(a.id, nombre(a.id))} ${catBadge(j.cat)}</h3>
+            <div class="small muted">${[a.torneos ? `${a.torneos} torneo${a.torneos === 1 ? "" : "s"} · ${sg(a.g, a.p)}` : "", a.ev.filter((e) => e.t === "liga" || e.t === "copa").length ? "Liga/Copa" : "", a.ev.some((e) => e.t === "gs" || e.t === "ss") ? "Grand Slam/SS" : "", a.ev.some((e) => e.t === "podio") ? "podio" : ""].filter(Boolean).join(" · ") || "&nbsp;"}</div></div>
+            ${a.torneos ? `<div class="nv-pts">${signed(a.pts)}<span class="small muted">pts TMT</span></div>` : ""}</div>
+            ${a.ev.map((e) => lineaEv(e, false)).join("")}</div>`; }).join("");
+      }
+      document.getElementById("nvBody").innerHTML = `
+        <div class="grid tiles section">
+          ${tile(jug.length, "Jugadores con novedades")}
+          ${tile(tors, "Torneos TMT", "con jugadores del club")}
+          ${tile(signed(neto), `Puntos TMT ${info("Suma de los puntos de rating TMT que ganaron (+) o perdieron (−) los jugadores en los torneos de este período. " + PTS)}`, "ganados − perdidos")}
+          ${tile(encs, "Encuentros Liga/Copa")}
+          ${tile(circ, "Grand Slam / SS")}
+        </div>${cuerpo}`;
+      const u = document.getElementById("nvUlt");
+      u && u.addEventListener("click", () => { novState.dias = 0; novState.hasta = ultima; novState.desde = addDias(ultima, -6); sync(); draw(); });
+    };
+    const sync = () => {
+      document.querySelectorAll("#nvRango .chip").forEach((c) => c.classList.toggle("on", +c.dataset.d === novState.dias));
+      const [d0, d1] = rango(); document.getElementById("nvD").value = d0; document.getElementById("nvH").value = d1;
+      document.querySelectorAll("#nvTipos .chip").forEach((c) => c.classList.toggle("on", c.dataset.g === "" ? !novState.grupos.size : novState.grupos.has(c.dataset.g)));
+    };
+    const tituloPeriodo = () => (novState.dias === 7 ? "Novedades de la última semana" : novState.dias ? `Novedades de los últimos ${novState.dias} días` : `Novedades del ${fdate(rango()[0]).slice(0, 5)} al ${fdate(rango()[1]).slice(0, 5)}`);
+    $app.innerHTML = `<div class="section"><h1 id="nvTitulo">Novedades de la última semana</h1>
+      <p class="muted" style="max-width:720px">Cómo les fue a los jugadores de ${esc(K().corto)}: torneos jugados y puntos de rating ganados o perdidos, Liga y Copa de Clubes, Grand Slam y Super Series, podios en los torneos del club y cambios en el ranking de FETEMBA.</p>
+      <div class="nv-filtros">
+        <div class="chips" id="nvRango"><button class="chip" data-d="7">Última semana</button><button class="chip" data-d="15">15 días</button><button class="chip" data-d="30">30 días</button><button class="chip" data-d="90">90 días</button><button class="chip" data-d="0">Fechas</button></div>
+        <div class="nv-fechas"><label class="small muted">Desde <input type="date" id="nvD"></label><label class="small muted">Hasta <input type="date" id="nvH"></label></div>
+        <div class="chips" id="nvTipos"><button class="chip" data-g="">Todo</button>${Object.entries(GRUPOS).map(([k, [ic, l]]) => `<button class="chip" data-g="${k}">${ic} ${l}</button>`).join("")}</div>
+        <div class="nv-fila"><input id="nvQ" type="search" placeholder="Buscar jugador…" autocomplete="off" value="${esc(novState.q)}">
+          <select id="nvAgr" aria-label="Agrupar"><option value="jug">Agrupar por jugador</option><option value="fecha">Agrupar por fecha</option></select>
+          <select id="nvOrd" aria-label="Ordenar"><option value="pts">Más puntos TMT primero</option><option value="nombre">Por nombre</option><option value="act">Más actividad primero</option></select></div>
+      </div><div id="nvBody"></div>
+      <p class="small muted" style="margin-top:16px">Hay novedades desde el ${fdate(N.desde)}. Se actualizan con cada descarga de datos (TMT, FETEMBA y FETEMBA Equipos); lo último que se ve puede tardar uno o dos días en publicarse.</p></div>`;
+    document.getElementById("nvAgr").value = novState.agr; document.getElementById("nvOrd").value = novState.orden;
+    document.getElementById("nvRango").addEventListener("click", (e) => { const b = e.target.closest(".chip"); if (!b) return;
+      novState.dias = +b.dataset.d; if (!novState.dias) { const [a, z] = rango(); novState.desde = novState.desde || a; novState.hasta = novState.hasta || z; } sync(); draw(); });
+    ["nvD", "nvH"].forEach((id) => document.getElementById(id).addEventListener("change", (e) => { novState.dias = 0; novState[id === "nvD" ? "desde" : "hasta"] = e.target.value; sync(); draw(); }));
+    document.getElementById("nvTipos").addEventListener("click", (e) => { const b = e.target.closest(".chip"); if (!b) return;
+      if (!b.dataset.g) novState.grupos.clear(); else novState.grupos.has(b.dataset.g) ? novState.grupos.delete(b.dataset.g) : novState.grupos.add(b.dataset.g); sync(); draw(); });
+    document.getElementById("nvQ").addEventListener("input", (e) => { novState.q = e.target.value; draw(); });
+    document.getElementById("nvAgr").addEventListener("change", (e) => { novState.agr = e.target.value; draw(); });
+    document.getElementById("nvOrd").addEventListener("change", (e) => { novState.orden = e.target.value; draw(); });
+    sync(); draw();
+  }
+
+  // ---------- Trivia: recorrido de trivias. Cada pregunta vale una "pelotita"; contestar bien las 11 de una trivia gana una "paleta" (insignia);
+  // completar una trivia desbloquea la siguiente. El avance se guarda solo en este dispositivo.
+  const pelotita = (est) => `<span class="pel pel-${est}"></span>`;
+  // Niveles de paleta según los aciertos de la trivia: oro = todas bien; plata = al menos el 80% (9 de 11); bronce = al menos el 60% (7 de 11)
+  const NIVEL = { oro: { medalla: "🥇", nombre: "oro", rango: 3 }, plata: { medalla: "🥈", nombre: "plata", rango: 2 }, bronce: { medalla: "🥉", nombre: "bronce", rango: 1 } };
+  const minimo = (nv, total) => (nv === "oro" ? total : Math.ceil(total * (nv === "plata" ? 0.8 : 0.6)));
+  const nivelDe = (n, total) => (n >= minimo("oro", total) ? "oro" : n >= minimo("plata", total) ? "plata" : n >= minimo("bronce", total) ? "bronce" : null);
+  const siguienteNivel = (nv) => (nv === "oro" ? null : nv === "plata" ? "oro" : nv === "bronce" ? "plata" : "bronce");
+  async function viewTrivia(id) {
+    $app.innerHTML = `<div class="loading">Cargando trivias…</div>`;
+    let T;
+    try { T = await getJSON("data/trivias.json"); } catch (e) { $app.innerHTML = `<div class="section"><h1>🧠 Trivia</h1><p class="muted">Todavía no hay trivias.</p></div>`; return; }
+    const KP = `${K().slug}.trivia`;
+    const leer = () => { const g = store.get(KP, {}); return g && typeof g === "object" && !Array.isArray(g) ? g : {}; };
+    // Avance guardado por versiones anteriores de la página (una clave por trivia: "<club>.trivia.<id>"): se pasa al formato actual para no perderlo
+    (() => {
+      const g = leer(); let cambio = false;
+      T.forEach((t) => {
+        const k = `${KP}.${t.id}`, v = store.get(k, null);
+        if (v && typeof v === "object" && typeof v.mejor === "number") {
+          if (!g[t.id]) { g[t.id] = { mejor: Math.min(v.mejor, t.preguntas.length), ultima: v.ultima ?? v.mejor, de: t.preguntas.length, intentos: 1, paleta: v.mejor >= t.preguntas.length, fecha: v.fecha || hoyAR() }; cambio = true; }
+          try { localStorage.removeItem(k); } catch (e) { /* sin almacenamiento */ }
+        }
+      });
+      if (cambio) store.set(KP, g);
+    })();
+    const completa = (t, g) => !!(g[t.id] && g[t.id].intentos > 0);
+    const nivelT = (t, g) => (completa(t, g) ? nivelDe(g[t.id].mejor || 0, t.preguntas.length) : null);   // la medalla sale del mejor puntaje
+    const abierta = (k, g) => k === 0 || completa(T[k - 1], g);   // la primera siempre; las demás cuando se completó la anterior
+    const idx = T.findIndex((t) => t.id === id);
+    const g0 = leer();
+
+    // ---- recorrido (lista de casillas + avance + insignias)
+    if (idx < 0 || !abierta(idx, g0)) {
+      const g = g0, totalPreg = T.reduce((a, t) => a + t.preguntas.length, 0);
+      const gan = T.reduce((a, t) => a + (g[t.id] ? g[t.id].mejor || 0 : 0), 0), hechas = T.filter((t) => completa(t, g)).length;
+      const nivs = T.map((t) => nivelT(t, g)), paletas = nivs.filter(Boolean).length, cuenta = (nv) => nivs.filter((x) => x === nv).length;
+      const sig = T.findIndex((t, k) => abierta(k, g) && !completa(t, g));
+      const pct = Math.round((gan / Math.max(totalPreg, 1)) * 100);
+      const casilla = (t, k) => {
+        const r = g[t.id] || {}, ab = abierta(k, g), n = t.preguntas.length, mj = r.mejor || 0, nv = nivs[k], sgte = completa(t, g) ? siguienteNivel(nv) : null;
+        const bolas = Array.from({ length: n }, (_, q) => pelotita(completa(t, g) ? (q < mj ? "ok" : "pend") : "pend")).join("");
+        const estado = !ab ? `<span class="triv-est lock">🔒 Se desbloquea al completar la trivia ${k}</span>`
+          : completa(t, g) ? `<span class="triv-est ${nv ? nv : "ok"}">${nv ? `${NIVEL[nv].medalla} Paleta de ${nv} · ${mj}/${n}` : `Completada · ${mj}/${n}`}</span>${sgte ? `<p class="small muted" style="margin:6px 0 0">Para la paleta de ${sgte} hay que tener ${minimo(sgte, n)} bien: te ${minimo(sgte, n) - mj === 1 ? "falta 1" : "faltan " + (minimo(sgte, n) - mj)}.</p>` : ""}`
+          : `<span class="triv-est ya">▶ ${k === sig ? "¡Te toca!" : "Jugar"}</span>`;
+        const cuerpo = `<span class="triv-num">${k + 1}</span><div class="triv-ic">${ab ? esc(t.icono || "🧠") : "🔒"}</div>
+          <div class="triv-info"><h3>${esc(t.titulo)}</h3><p class="small muted">${esc(t.descripcion || "")}</p><div class="pels" aria-label="${mj} de ${n} pelotitas">${bolas}</div>${estado}</div>`;
+        return ab ? `<a class="triv-casilla ${k === sig ? "sig" : ""} ${nv ? "med-" + nv : ""}" href="#/trivia/${esc(t.id)}">${cuerpo}</a>`
+          : `<div class="triv-casilla lock" aria-disabled="true">${cuerpo}</div>`;
+      };
+      $app.innerHTML = `<div class="section"><h1>🧠 Trivia</h1>
+        <p class="muted" style="max-width:680px">Un recorrido de ${T.length} trivias sobre las reglas del tenis de mesa. Cada pregunta vale una <b>pelotita</b>; según tus aciertos ganás una <b>paleta</b> para tus insignias: <b>🥉 de bronce</b> con ${minimo("bronce", T[0].preguntas.length)} bien, <b>🥈 de plata</b> con ${minimo("plata", T[0].preguntas.length)} y <b>🥇 de oro</b> con las ${T[0].preguntas.length}. Al completar una trivia se desbloquea la siguiente, y podés repetirla para mejorar tu paleta.</p>
+        ${idx >= 0 ? `<div class="note">🔒 Esa trivia todavía está bloqueada: primero completá la anterior.</div>` : ""}
+        <div class="card section triv-avance"><h3 style="margin:0 0 10px">Tu avance</h3>
+          <div class="grid tiles">${tile(`${gan}<span class="small muted">/${totalPreg}</span>`, "Pelotitas ganadas")}${tile(`${hechas}<span class="small muted">/${T.length}</span>`, "Trivias completadas")}${tile(`${paletas}<span class="small muted">/${T.length}</span>`, "Paletas (insignias)", `🥇 ${cuenta("oro")} · 🥈 ${cuenta("plata")} · 🥉 ${cuenta("bronce")}`)}</div>
+          <div class="bar" style="margin-top:12px"><span style="width:${pct}%;background:var(--celeste)"></span><span style="width:${100 - pct}%;background:var(--linea)"></span></div>
+          <h4 style="margin:16px 0 8px">Mis insignias</h4>
+          <div class="insignias">${T.map((t, k) => { const nv = nivs[k]; return `<span class="insig ${nv ? "on " + nv : ""}" title="${esc(t.titulo)}${nv ? " · paleta de " + nv : " · todavía sin paleta"}"><i>🏓</i><b>${k + 1}</b>${nv ? `<s>${NIVEL[nv].medalla}</s>` : ""}</span>`; }).join("")}</div>
+          ${cuenta("oro") === T.length ? `<p style="margin:12px 0 0"><b>🏆 ¡Completaste todo el recorrido con paleta de oro en cada trivia! Sos un crack del reglamento.</b></p>` : paletas === T.length ? `<p style="margin:12px 0 0"><b>🎉 ¡Tenés paleta en las ${T.length} trivias!</b> <span class="small muted">Repetí las de bronce y plata para llevarte el oro.</span></p>` : sig >= 0 ? `<p class="small muted" style="margin:12px 0 0">Siguiente: <b>${sig + 1}. ${esc(T[sig].titulo)}</b></p>` : `<p class="small muted" style="margin:12px 0 0">Completaste todas las trivias: repetí las que no tienen paleta para ganarla.</p>`}</div>
+        <div class="triv-tablero">${T.map(casilla).join("")}</div>
+        ${hechas ? `<p class="small muted" style="margin-top:14px">Tu avance se guarda solo en este celular o computadora. <button class="linkbtn" id="trBorrar" type="button">Borrar mi avance</button></p>` : ""}</div>`;
+      const bb = document.getElementById("trBorrar");
+      bb && bb.addEventListener("click", () => { if (confirm("¿Borrar todo tu avance en las trivias (pelotitas, paletas e insignias)?")) { store.set(KP, {}); viewTrivia(""); } });
+      return;
+    }
+
+    // ---- una trivia: una pregunta por vez
+    const trivia = T[idx], preg = trivia.preguntas, total = preg.length;
+    const est = { i: 0, aciertos: 0, fallos: [], resp: null, res: [] };
+    // las opciones se mezclan cada vez (salvo verdadero/falso), así la correcta no queda siempre en el mismo lugar
+    const preparar = (q) => { const o = q.opciones.map((_, k) => k); if (q.tipo !== "vf") for (let k = o.length - 1; k > 0; k--) { const j = Math.floor(Math.random() * (k + 1)); [o[k], o[j]] = [o[j], o[k]]; } return o; };
+    let orden = preparar(preg[0]);
+    const bolas = () => Array.from({ length: total }, (_, q) => pelotita(q < est.res.length ? (est.res[q] ? "ok" : "mal") : q === est.res.length ? "act" : "pend")).join("");
+    const pantalla = () => {
+      if (est.i >= total) return final();
+      const q = preg[est.i];
+      $app.innerHTML = `<div class="section triv"><a href="#/trivia" class="small">← Recorrido</a>
+        <h1 style="margin:8px 0 4px">${esc(trivia.icono || "🧠")} ${idx + 1}. ${esc(trivia.titulo)}</h1>
+        <div class="triv-prog"><span class="small muted">Pregunta <b>${est.i + 1}</b> de ${total}</span><span class="small muted">Pelotitas: <b>${est.aciertos}</b></span></div>
+        <div class="pels grande" id="trPel" aria-label="Pelotitas">${bolas()}</div>
+        <div class="card triv-q"><p class="triv-texto">${esc(q.texto)}</p>
+          <div class="triv-ops ${q.tipo === "vf" ? "vf" : ""}" id="trOps">${orden.map((k, n) => `<button class="triv-op" data-k="${k}" type="button"><span class="triv-n">${n + 1}</span>${esc(q.opciones[k])}</button>`).join("")}</div>
+          <div id="trRes" aria-live="polite"></div></div></div>`;
+      document.getElementById("trOps").addEventListener("click", (e) => { const b = e.target.closest(".triv-op"); if (b && est.resp == null) responder(+b.dataset.k); });
+    };
+    const responder = (k) => {
+      const q = preg[est.i], ok = k === q.correcta; est.resp = k; est.res.push(ok);
+      if (ok) est.aciertos++; else est.fallos.push({ q, k });
+      document.querySelectorAll(".triv-op").forEach((b) => { const bk = +b.dataset.k; b.disabled = true; b.classList.toggle("ok", bk === q.correcta); b.classList.toggle("mal", bk === k && !ok); });
+      document.getElementById("trPel").innerHTML = bolas();
+      document.querySelector(".triv-prog span:last-child").innerHTML = `Pelotitas: <b>${est.aciertos}</b>`;
+      const ult = est.i === total - 1;
+      document.getElementById("trRes").innerHTML = `<div class="triv-fb ${ok ? "ok" : "mal"}"><b>${ok ? "✅ ¡Correcto! +1 pelotita" : "❌ Casi…"}</b>${ok ? "" : ` La respuesta era <b>${esc(q.opciones[q.correcta])}</b>.`}${q.explicacion ? `<p style="margin:6px 0 0">${esc(q.explicacion)}</p>` : ""}</div>
+        <p style="margin:12px 0 0"><button class="btn" id="trSig" type="button">${ult ? "Ver mi resultado" : "Siguiente →"}</button></p>`;
+      const sig = document.getElementById("trSig"); sig.focus({ preventScroll: true }); sig.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      sig.addEventListener("click", () => { est.i++; est.resp = null; if (est.i < total) orden = preparar(preg[est.i]); pantalla(); window.scrollTo(0, 0); });
+    };
+    const final = () => {
+      const g = leer(), ant = g[trivia.id] || {}, perfecto = est.aciertos === total, primeraVez = !(ant.intentos > 0);
+      const nivAnt = primeraVez ? null : nivelDe(ant.mejor || 0, total);                // medalla que ya tenías en esta trivia
+      const mejor = Math.max(est.aciertos, ant.mejor || 0), nivEste = nivelDe(est.aciertos, total), nivNuevo = nivelDe(mejor, total);
+      const subio = nivNuevo && (!nivAnt || NIVEL[nivNuevo].rango > NIVEL[nivAnt].rango);   // ¿ganaste o mejoraste la paleta con este intento?
+      g[trivia.id] = { mejor, ultima: est.aciertos, de: total, intentos: (ant.intentos || 0) + 1, paleta: nivNuevo === "oro", nivel: nivNuevo, fecha: hoyAR() };
+      store.set(KP, g);
+      const sigT = T[idx + 1], desbloquea = primeraVez && sigT;
+      const todas = T.every((t) => nivelT(t, g) === "oro");
+      const proximo = siguienteNivel(nivNuevo), faltan = proximo ? minimo(proximo, total) - est.aciertos : 0;
+      const msg = perfecto ? "¡Perfecto! Contestaste bien todas." : nivEste === "plata" ? "👏 ¡Muy bien! Te faltó poco para el oro." : nivEste === "bronce" ? "👍 Bien, con un repasito sale la plata." : "💪 A seguir practicando: repasá y volvé a probar.";
+      $app.innerHTML = `<div class="section triv"><a href="#/trivia" class="small">← Recorrido</a>
+        <h1 style="margin:8px 0">Resultado · ${esc(trivia.titulo)}</h1>
+        <div class="card triv-q" style="text-align:center">
+          ${nivEste ? `<div class="triv-paleta ${nivEste}" aria-hidden="true">🏓<small>${NIVEL[nivEste].medalla}</small></div><h2 style="margin:4px 0 2px">${subio ? `¡Ganaste la paleta de ${nivNuevo}!` : `Paleta de ${nivEste}`}</h2><p class="muted" style="margin:0 0 8px">${subio ? (nivAnt ? `Mejoraste tu insignia: pasó de ${nivAnt} a ${nivNuevo}.` : "Se sumó a tus insignias.") : `Ya tenías la de ${nivNuevo} en tus insignias.`}</p>` : ""}
+          <div class="triv-score">${est.aciertos}<span>/${total}</span></div><p class="small muted" style="margin:0">pelotitas</p>
+          <div class="pels grande centro" aria-label="Tus respuestas">${est.res.map((ok) => pelotita(ok ? "ok" : "mal")).join("")}</div>
+          <div class="insignias centro" aria-label="Tus insignias">${T.map((t, k) => { const nv = nivelT(t, g); return `<span class="insig ${nv ? "on " + nv : ""} ${k === idx && subio ? "nueva" : ""}" title="${esc(t.titulo)}${nv ? " · paleta de " + nv : ""}"><i>🏓</i><b>${k + 1}</b>${nv ? `<s>${NIVEL[nv].medalla}</s>` : ""}</span>`; }).join("")}</div>
+          <p class="small muted" style="margin:0 0 6px">Tus paletas: <b>${T.filter((t) => nivelT(t, g)).length}</b> de ${T.length} · 🥇 ${T.filter((t) => nivelT(t, g) === "oro").length} · 🥈 ${T.filter((t) => nivelT(t, g) === "plata").length} · 🥉 ${T.filter((t) => nivelT(t, g) === "bronce").length}</p>
+          <p style="font-size:17px;margin:8px 0 2px">${msg}</p>
+          ${proximo && faltan > 0 ? `<p class="small" style="margin:0 0 4px"><b>${faltan === 1 ? "Te faltó 1 pelotita" : `Te faltaron ${faltan} pelotitas`} para la paleta de ${proximo}</b> (${minimo(proximo, total)} de ${total}).${primeraVez ? " La trivia queda completada y se desbloquea la siguiente." : ""}</p>` : ""}
+          <p class="small muted">${est.aciertos} correctas y ${total - est.aciertos} incorrectas · ${Math.round((est.aciertos / total) * 100)}% de aciertos${ant.intentos > 0 && est.aciertos > (ant.mejor || 0) ? " · ¡nuevo récord!" : ` · tu mejor: ${g[trivia.id].mejor}/${total}`}</p>
+          ${desbloquea ? `<div class="triv-fb ok" style="text-align:left"><b>🔓 Se desbloqueó la trivia ${idx + 2}:</b> ${esc(sigT.icono || "")} ${esc(sigT.titulo)}</div>` : ""}
+          ${todas ? `<div class="triv-fb ok" style="text-align:left"><b>🏆 ¡Tenés la paleta de oro en las ${T.length} trivias!</b> Completaste todo el recorrido.</div>` : ""}
+          <p style="margin:14px 0 0">${sigT ? `<a class="btn" href="#/trivia/${esc(sigT.id)}">Siguiente trivia →</a> ` : ""}<button class="btn ${sigT ? "ghost" : ""}" id="trRep" type="button">${perfecto ? "Jugar de nuevo" : proximo ? `Reintentar (paleta de ${proximo})` : "Reintentar"}</button> <a class="btn ghost" href="#/trivia">Ver recorrido</a> <button class="btn ghost" id="trShare" type="button">Compartir</button> <span class="small muted" id="trMsg"></span></p></div>
+        ${est.fallos.length ? `<div class="card section"><h3>Para repasar (${est.fallos.length})</h3>${est.fallos.map(({ q, k }) => `<div class="triv-rev"><b>${esc(q.texto)}</b><div class="small"><span class="down">Respondiste: ${esc(q.opciones[k])}</span> · <span class="up">Correcta: ${esc(q.opciones[q.correcta])}</span></div>${q.explicacion ? `<div class="small muted">${esc(q.explicacion)}</div>` : ""}</div>`).join("")}</div>` : ""}</div>`;
+      document.getElementById("trRep").addEventListener("click", () => { est.i = 0; est.aciertos = 0; est.fallos = []; est.resp = null; est.res = []; orden = preparar(preg[0]); pantalla(); window.scrollTo(0, 0); });
+      document.getElementById("trShare").addEventListener("click", async () => {
+        const texto = nivEste ? `¡Gané la paleta de ${nivEste} ${NIVEL[nivEste].medalla} en «${trivia.titulo}» de la trivia de ${K().corto}! ${est.aciertos} de ${total} pelotitas.` : `Saqué ${est.aciertos}/${total} pelotitas en «${trivia.titulo}» de la trivia de ${K().corto}. ¿Te animás?`;
+        const url = location.href.split("#")[0] + "#/trivia", m = document.getElementById("trMsg");
+        try { if (navigator.share) { await navigator.share({ title: trivia.titulo, text: texto, url }); return; } await navigator.clipboard.writeText(`${texto} ${url}`); m.textContent = "¡Copiado!"; } catch (e) { m.textContent = ""; }
+      });
+    };
+    pantalla();
+  }
+
   function viewApp() {
     const url = location.href.split("#")[0];
     const step = (n, t) => `<li><span class="stepn">${n}</span><span>${t}</span></li>`;
-    $app.innerHTML = `<div class="section"><h1>📲 SPIN en tu celular</h1>
+    $app.innerHTML = `<div class="section"><h1>📲 ${esc(K().corto)} en tu celular</h1>
       <p class="muted" style="max-width:680px">Instalá la página como una app: queda un ícono con el escudo del club en la pantalla de inicio, se abre a pantalla completa y funciona aunque no tengas señal (con los últimos datos que hayas visto).</p>
       ${isStandalone() ? `<div class="note">✅ Ya estás usando la app instalada.</div>` : ""}
       ${deferredPrompt ? `<p><button class="btn" id="installNow">📲 Instalar ahora</button></p>` : ""}
@@ -766,7 +1132,7 @@
         <div class="card"><h3>🤖 Android (Chrome)</h3><ol class="steps">
           ${step(1, "Abrí este sitio en <b>Chrome</b>.")}
           ${step(2, "Tocá el botón <b>📲 Instalar app</b> de arriba, o el menú <b>⋮</b> → <b>Instalar app</b> / <b>Agregar a pantalla principal</b>.")}
-          ${step(3, "Confirmá con <b>Instalar</b>. El ícono de SPIN aparece con tus apps.")}
+          ${step(3, `Confirmá con <b>Instalar</b>. El ícono de ${esc(K().corto)} aparece con tus apps.`)}
         </ol></div>
         <div class="card"><h3>🍎 iPhone / iPad (Safari)</h3><ol class="steps">
           ${step(1, "Abrí este sitio en <b>Safari</b>.")}
@@ -774,6 +1140,11 @@
           ${step(3, "Elegí <b>Agregar a pantalla de inicio</b> y después <b>Agregar</b>.")}
         </ol></div>
       </div>
+      ${K().qr ? `<div class="card section" style="display:flex;gap:18px;align-items:center;flex-wrap:wrap">
+        <img src="assets/qr.png" alt="Código QR para abrir ${esc(K().corto)}" width="180" height="180" style="border-radius:10px;background:#fff;flex:none">
+        <div style="flex:1;min-width:200px"><h3>📷 Escaneá el QR</h3>
+          <p class="muted">Apuntá la cámara de tu celular al código: se abre el sitio y desde ahí seguís los pasos de arriba para instalar la app.</p>
+          <p class="small muted">Podés mostrárselo a otros jugadores directamente desde esta pantalla.</p></div></div>` : ""}
       <div class="card"><h3>🔗 Compartí el link</h3>
         <p style="word-break:break-all"><a href="${esc(url)}">${esc(url)}</a></p>
         <p><button class="btn ghost" id="shareBtn">Compartir / copiar link</button> <span class="small muted" id="shareMsg"></span></p>
@@ -784,7 +1155,7 @@
     document.getElementById("shareBtn").addEventListener("click", async () => {
       const msg = document.getElementById("shareMsg");
       try {
-        if (navigator.share) { await navigator.share({ title: "SPIN Tenis de Mesa", text: "Jugadores y estadísticas del Club SPIN", url }); return; }
+        if (navigator.share) { await navigator.share({ title: K().nombre, text: `Jugadores y estadísticas de ${K().nombre}`, url }); return; }
         await navigator.clipboard.writeText(url); msg.textContent = "¡Link copiado!";
       } catch (e) { msg.textContent = ""; }
     });
@@ -793,20 +1164,23 @@
   // ---------- Favoritos (jugadores guardados en este dispositivo)
   async function viewPerfil() {
     killCharts();
-    const ids = favs.list().filter((id) => byId(id));
+    const guardados = favs.list(), ids = guardados.filter((id) => byId(id));
+    const ausentes = guardados.length - ids.length; // siguen guardados; solo que hoy no figuran en los datos del club
+    const avisoAus = ausentes ? `<p class="small muted" style="margin-top:14px">ℹ️ ${ausentes === 1 ? "Un favorito guardado no figura" : ausentes + " favoritos guardados no figuran"} en los datos actuales del club (por ejemplo, si el jugador cambió de club). Se conserva${ausentes === 1 ? "" : "n"} guardado${ausentes === 1 ? "" : "s"} y vuelve${ausentes === 1 ? "" : "n"} a aparecer si el jugador regresa al plantel.</p>` : "";
     if (ids.length) {
-      let sel = store.get("spin.perfilSel", null);
+      let sel = store.get(K().slug + ".perfilSel", null);
       if (!ids.includes(sel)) sel = ids[0];
-      document.title = `Favoritos · ${niceName(byId(sel).name)} · SPIN`;
+      document.title = `Favoritos · ${niceName(byId(sel).name)} · ${K().corto}`;
       await viewJugador(sel, ids);
+      if (avisoAus) $app.insertAdjacentHTML("beforeend", `<div class="section">${avisoAus}</div>`);
       return;
     }
-    document.title = "Favoritos · SPIN Tenis de Mesa";
+    document.title = `Favoritos · ${K().nombre}`;
     $app.innerHTML = `<div class="section"><h1>⭐ Favoritos</h1>
       <p class="muted" style="max-width:640px">Agregá tu ficha (o la de los jugadores que seguís) y la vas a tener siempre a mano acá. Buscá un jugador y tocá <b>☆ Agregar</b>, o entrá a cualquier ficha y tocá <b>☆ Agregar a Favoritos</b>.</p>
       <div class="filters"><input id="pfQ" type="search" placeholder="Buscar jugador…" autocomplete="off"></div>
       <ul class="list card" id="pfRes" style="margin-top:12px"></ul>
-      <p class="small muted">Se guarda solo en este celular o computadora, no hace falta registrarse. Si borrás los datos del navegador, se pierde.</p></div>`;
+      <p class="small muted">Se guarda solo en este celular o computadora, no hace falta registrarse. Si borrás los datos del navegador, se pierde.</p>${avisoAus}</div>`;
     const norm = (x) => x.toLowerCase().normalize("NFD").replace(/\p{Diacritic}/gu, "");
     const res = document.getElementById("pfRes");
     const draw = (q) => {
@@ -816,15 +1190,13 @@
       res.innerHTML = rows.map((p) => `<li><span class="grow">${plink(p.id, niceName(p.name))} <span class="small muted">${p.cat ? "Cat. " + esc(p.cat) : ""}</span></span><button class="btn" data-id="${esc(p.id)}">☆ Agregar</button></li>`).join("");
     };
     document.getElementById("pfQ").addEventListener("input", (e) => draw(e.target.value));
-    res.addEventListener("click", (e) => { const b = e.target.closest("button[data-id]"); if (b) { favs.toggle(b.dataset.id); store.set("spin.perfilSel", b.dataset.id); viewPerfil(); } });
+    res.addEventListener("click", (e) => { const b = e.target.closest("button[data-id]"); if (b) { favs.toggle(b.dataset.id); store.set(K().slug + ".perfilSel", b.dataset.id); viewPerfil(); } });
     draw("");
   }
 
   // ---------- contacto: el correo se arma acá para que no quede escrito entero en el HTML
-  const MAIL = ["porradevelopment", "gmail.com"];
-  const mailto = () => `mailto:${MAIL[0]}@${MAIL[1]}?subject=${encodeURIComponent("Sitio SPIN Tenis de Mesa")}`;
-  const setContactLinks = (root = document) => root.querySelectorAll("a.contacto").forEach((a) => { a.href = mailto(); });
-  setContactLinks();
+  const mailto = () => { const m = (CLUB.sitio && CLUB.sitio.contacto) || []; return `mailto:${m[0]}@${m[1]}?subject=${encodeURIComponent("Sitio " + K().nombre)}`; };
+  const setContactLinks = (root = document) => { if (CLUB && CLUB.sitio && CLUB.sitio.contacto) root.querySelectorAll("a.contacto").forEach((a) => { a.href = mailto(); }); };
 
   // ---------- aviso legal
   function viewLegal() {
@@ -838,26 +1210,26 @@
         </ul>
         <p>Los datos se actualizan automáticamente dos veces por semana, así que puede haber diferencias o demoras respecto de las fuentes.</p></div>
       <div class="card section"><h3>A quién pertenecen los datos</h3>
-        <p>La información y los datos <b>no nos pertenecen</b>: son propiedad de TMT y de FETEMBA, según corresponda. Este sitio solo los reúne y los presenta para los jugadores del Club SPIN. Ante cualquier diferencia, valen siempre los datos publicados por cada fuente.</p>
+        <p>La información y los datos <b>no nos pertenecen</b>: son propiedad de TMT y de FETEMBA, según corresponda. Este sitio solo los reúne y los presenta para los jugadores de ${esc(K().nombre)}. Ante cualquier diferencia, valen siempre los datos publicados por cada fuente.</p>
         <p>Este sitio <b>no es oficial</b> de TMT ni de FETEMBA, y no tiene relación con esas organizaciones más allá de consultar su información pública.</p></div>
       <div class="card section"><h3>Privacidad</h3>
         <p>No se publican edades ni fechas de nacimiento de los jugadores. El sitio no pide registro ni guarda datos personales: los jugadores que agregás a <a href="#/favoritos">Favoritos</a> quedan solo en tu celular o computadora.</p>
         <p>Para saber cuánta gente usa el sitio y qué secciones se miran, se cuentan las visitas con <a href="https://www.goatcounter.com/" target="_blank" rel="noopener">GoatCounter</a>: un contador <b>sin cookies</b> que no guarda datos personales ni identifica a nadie. No se mide qué jugador se mira.</p>
-        <p>Si querés que se corrija o se quite algún dato, escribime por <a class="contacto" href="#/legal">correo</a> o al Instagram del club, <a href="https://www.instagram.com/spintdmarg/" target="_blank" rel="noopener">@spintdmarg</a>.</p></div>
+        <p>Si querés que se corrija o se quite algún dato, escribime por <a class="contacto" href="#/legal">correo</a> o al Instagram del club, <a href="${esc(K().instagram)}" target="_blank" rel="noopener">${esc(K().instagram_usuario || "Instagram")}</a>.</p></div>
       <div class="card section"><h3>Derechos</h3>
-        <p>© 2026 Pablo Javier Pereyra. El diseño y el desarrollo del sitio son de su autor. Los datos, nombres y resultados pertenecen a sus respectivas fuentes, y el escudo, al Club SPIN Tenis de Mesa.</p>
+        <p>© ${esc(CLUB.sitio.anio)} ${esc(CLUB.sitio.autor)}. El diseño y el desarrollo del sitio son de su autor. Los datos, nombres y resultados pertenecen a sus respectivas fuentes, y el escudo, a ${esc(K().nombre)}.</p>
         <p><a class="btn ghost contacto" href="#/legal">✉️ Contacto</a></p></div>
     </div>`;
     setContactLinks($app);
   }
 
   // ---------- contador de visitas (GoatCounter: sin cookies, no guarda datos personales)
-  // Cuenta cada sección como /demo/<sección> (el sitio nuevo cuenta como /<club>/<sección>: así no se mezclan).
-  // Las fichas se juntan en una sola ("jugador"): no se mide qué jugador se mira. Si el contador no cargó, no pasa nada.
+  // Cuenta cada sección (/<club>/<sección>). Las fichas se juntan en una sola ("jugador"): no se mide qué jugador se mira.
+  // Si el contador no cargó (sin conexión, bloqueado, localhost), no pasa nada.
   let contarPendiente = null;
   const contar = (r) => {
     try {
-      const path = `/demo/${r === "perfil" ? "favoritos" : r}`;
+      const path = `/${K().slug || "club"}/${r === "perfil" ? "favoritos" : r}`;
       const gc = window.goatcounter;
       if (gc && gc.count) { gc.count({ path }); return; }
       if (contarPendiente === null) window.addEventListener("load", () => { try { if (window.goatcounter && window.goatcounter.count) window.goatcounter.count({ path: contarPendiente }); } catch (e) { /* sin contador */ } });
@@ -882,6 +1254,8 @@
     if (r === "jugadores") viewJugadores();
     else if (r === "jugador") await viewJugador(decodeURIComponent(parts[1] || ""));
     else if (r === "torneos") viewTorneos();
+    else if (r === "novedades") await viewNovedades();
+    else if (r === "trivia") await viewTrivia(decodeURIComponent(parts[1] || ""));
     else if (r === "comparar") await viewComparar(new URLSearchParams(qs || ""));
     else if (r === "club") viewClub();
     else if (r === "app") viewApp();
@@ -892,8 +1266,8 @@
     else if (r === "favoritos" || r === "perfil") { await viewPerfil(); return; }
     else if (r === "legal") viewLegal();
     else viewInicio();
-    const name = { jugadores: "Jugadores", torneos: "Torneos", comparar: "Comparar", club: "Dónde estamos", app: "Instalar app", calendario: "Calendario", liga: "Liga de Equipos", copa: "Copa de Clubes", circuito: "Grand Slam y Super Series", legal: "Aviso legal" }[r];
-    document.title = r === "jugador" ? `${niceName(byId(decodeURIComponent(parts[1] || ""))?.name || "Jugador")} · SPIN` : name ? `${name} · SPIN Tenis de Mesa` : "SPIN Tenis de Mesa · Jugadores y estadísticas";
+    const name = { jugadores: "Jugadores", torneos: "Torneos", novedades: "Novedades de la última semana", trivia: "Trivia", comparar: "Comparar", club: "Dónde estamos", app: "Instalar app", calendario: "Calendario", liga: "Liga de Equipos", copa: "Copa de Clubes", circuito: "Grand Slam y Super Series", legal: "Aviso legal" }[r];
+    document.title = r === "jugador" ? `${niceName(byId(decodeURIComponent(parts[1] || ""))?.name || "Jugador")} · ${K().corto}` : name ? `${name} · ${K().nombre}` : `${K().nombre} · Jugadores y estadísticas`;
   }
 
   // menú desplegable "Mi Club": en la compu se abre al tocar (o pasar el mouse); en el menú ☰ queda siempre abierto
@@ -908,8 +1282,19 @@
   });
   getJSON("data/club.json").then((c) => {
     CLUB = c;
+    setContactLinks();
+    if (c.sitio && c.sitio.clubes > 1) document.getElementById("otrosClubes").hidden = false;
+    // pie: cuándo se actualizó cada parte de los datos (cada una tiene su propia Action y su horario); con el cursor encima, fecha y hora completas
+    const TZ = "America/Argentina/Buenos_Aires";
+    const diaAR = (x) => x.toLocaleDateString("sv-SE", { timeZone: TZ });
+    const cuando = (iso) => { const x = new Date(iso); if (isNaN(x)) return ""; const k = diaAR(x);
+      return k === diaAR(new Date()) ? "hoy" : k === diaAR(new Date(Date.now() - 864e5)) ? "ayer" : x.toLocaleDateString("es-AR", { timeZone: TZ, day: "numeric", month: "numeric" }); };
+    const ACT = [["jugadores", "Jugadores"], ["calendario", "Calendario"], ["proximos", "Próximos partidos"], ["liga_copa", "Liga y Copa"], ["circuito", "Grand Slam y SS"]];
+    const act = c.actualizaciones || {};
+    const partes = ACT.filter(([k]) => act[k] && cuando(act[k])).map(([k, n]) => `<span title="${esc(new Date(act[k]).toLocaleString("es-AR", { timeZone: TZ, dateStyle: "short", timeStyle: "short" }))}">${n}: ${cuando(act[k])}</span>`);
     const d = c.updated ? new Date(c.updated) : null;
-    document.getElementById("updated").textContent = d ? `Última actualización: ${d.toLocaleDateString("es-AR")} ${d.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" })}` : "";
+    document.getElementById("updated").innerHTML = partes.length ? `Datos actualizados · ${partes.join(" · ")}`
+      : d ? `Última actualización: ${esc(d.toLocaleDateString("es-AR"))} ${esc(d.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" }))}` : "";
     window.addEventListener("hashchange", route);
     route();
   }).catch(() => { $app.innerHTML = `<div class="loading">No se pudieron cargar los datos.</div>`; });

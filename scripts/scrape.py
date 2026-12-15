@@ -1,10 +1,12 @@
-"""Descarga los datos de los jugadores del Club SPIN desde TMT y FETEMBA.
+"""Descarga los datos de los jugadores de cada club desde TMT y FETEMBA.
 
-Genera:
-  data/tmt_raw.json  - jugadores del club en Tenis de Mesa para Todos (TMT)
-  data/fet_raw.json  - datos del club y sus jugadores en FETEMBA (incluye Grand Slam y Super Series)
+Los códigos de cada club salen de clubes/<slug>/club.json. Genera, en data/<slug>/:
+  tmt_raw.json  - jugadores del club en Tenis de Mesa para Todos (TMT)
+  fet_raw.json  - datos del club y sus jugadores en FETEMBA (incluye Grand Slam y Super Series)
+  cal_raw.json  - torneos que organiza el club en TMT (próximos y podios de los jugados)
 
-Uso:  python scripts/scrape.py                 # todo (calendario + jugadores + circuito)
+Uso:  python scripts/scrape.py                 # todo (calendario + jugadores + circuito), todos los clubes
+      python scripts/scrape.py --club spin-tdm # un solo club (se puede repetir --club)
       python scripts/scrape.py calendario      # solo el calendario de torneos del club
       python scripts/scrape.py jugadores       # solo jugadores (TMT + FETEMBA)
       python scripts/scrape.py circuito        # solo Grand Slam y Super Series (busca novedades)
@@ -19,17 +21,29 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+
+import clubcfg
 from bs4 import BeautifulSoup
 
 TMT = "https://www.tenisdemesaparatodos.com"
 FET = "https://fetemba.bsweb.com.ar"
-TMT_CLUB = 234          # Spin TDM en TMT
-FET_CLUB = 76           # Spin TDM en FETEMBA
 ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data"
+# Del club que se está procesando (los fija configure() a partir de clubes/<slug>/club.json)
+TMT_CLUB = None         # código del club en TMT
+FET_CLUB = None         # id del club en FETEMBA
+DATA = None             # data/<slug>/
+LIGAS = {}              # ligas de TMT que organiza el club: {id: nombre}
+
+
+def configure(cfg):
+    global TMT_CLUB, FET_CLUB, DATA, LIGAS
+    TMT_CLUB = cfg["tmt"].get("club")
+    FET_CLUB = cfg["fetemba"].get("club")
+    DATA = clubcfg.data_dir(cfg["slug"])
+    LIGAS = {int(k): v["nombre"] for k, v in (cfg["tmt"].get("ligas") or {}).items()}
 
 S = requests.Session()
-S.headers["User-Agent"] = "Mozilla/5.0 (club SPIN stats bot; +https://github.com)"
+S.headers["User-Agent"] = "Mozilla/5.0 (clubes-tdm stats bot; +https://github.com)"
 
 
 def get(url, binary=True, tries=4):
@@ -232,9 +246,7 @@ def scrape_fet_player(fc):
 
 
 # ------------------------------------------------------- Torneos del club (TMT)
-# Ligas de TMT organizadas por SPIN (torneos.asp?filtroLiga=<id>)
-LIGAS = {273: "Spin TDM - Donic", 246: "Spin TDM - Sede Villa Crespo",
-         349: "Spin TDM DONIC - Sede Saavedra", 284: "Donic Spin TdM - Villa Pueyrredón"}
+# Las ligas de TMT que organiza cada club (torneos.asp?filtroLiga=<id>) están en su club.json -> tmt.ligas
 MESES = {m: i + 1 for i, m in enumerate("enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split())}
 MESES["setiembre"] = 9
 
@@ -330,7 +342,7 @@ def parse_podios(html):
 
 
 def scrape_calendar():
-    """Próximos torneos organizados por SPIN y podios de los ya jugados (usa caché para no re-bajar los viejos)."""
+    """Próximos torneos organizados por el club y podios de los ya jugados (usa caché para no re-bajar los viejos)."""
     path = DATA / "cal_raw.json"
     prev = {}
     if path.exists():
@@ -352,7 +364,7 @@ def scrape_calendar():
             upcoming.append(u)
     if not past and not upcoming:
         print("Calendario: TMT no respondió; se conservan los datos anteriores.")
-        return
+        return False
 
     def fill(t):
         if t["code"] in prev:
@@ -370,13 +382,15 @@ def scrape_calendar():
                                 "ligas": {str(k): v for k, v in LIGAS.items()},
                                 "upcoming": upcoming, "past": past}, ensure_ascii=False))
     print("Calendario:", len(upcoming), "próximos,", len(past), "jugados")
+    return True
 
 
 def scrape_players():
+    """Devuelve True si bajó todo; False si TMT quedó actualizado pero FETEMBA no respondió (parcial)."""
     club_html = get(f"{TMT}/clubes_ampliar.asp?codigo={TMT_CLUB}")
     roster = parse_roster(club_html) if club_html else []
     if len(roster) < 10:
-        sys.exit("No se pudo leer el plantel de TMT; se conservan los datos anteriores.")
+        raise RuntimeError("No se pudo leer el plantel de TMT; se conservan los datos anteriores.")
     with ThreadPoolExecutor(4) as ex:
         players = list(ex.map(scrape_tmt_player, roster))
     now = datetime.now(timezone.utc).isoformat()
@@ -385,10 +399,10 @@ def scrape_players():
                                                   ensure_ascii=False))
     print("TMT:", len(players), "jugadores")
 
-    club = get(f"{FET}/api/publico/clubes/{FET_CLUB}", binary=False)
+    club = get(f"{FET}/api/publico/clubes/{FET_CLUB}", binary=False) if FET_CLUB else None
     if not club:
         print("FETEMBA no disponible; se conservan los datos anteriores.")
-        return
+        return False
     by_tmt = {p["code"]: p["fet"]["code"] for p in players if p.get("fet") and p["fet"].get("code")}
     fet_ids = {str(j["id"]) for j in club["jugadores"]}
     with ThreadPoolExecutor(4) as ex:
@@ -403,10 +417,12 @@ def scrape_players():
         if r and "circ" in old.get(str(r["id"]), {}):
             r["circ"] = old[str(r["id"])]["circ"]
     out = {"updated": now, "circ_eventos": prev.get("circ_eventos") or {}, "circ_updated": prev.get("circ_updated"),
+           "circ_checked": prev.get("circ_checked"),
            "club": {k: club.get(k) for k in ("id", "nombre", "datos", "delegados", "ranking", "jugadores")},
            "byTmt": {k: v for k, v in bt.items() if v}, "fetOnly": {k: v for k, v in fo.items() if v}}
     (DATA / "fet_raw.json").write_text(json.dumps(out, ensure_ascii=False))
     print("FETEMBA:", len(out["byTmt"]), "vinculados +", len(out["fetOnly"]), "solo FETEMBA")
+    return True
 
 
 def load_fet_raw():
@@ -431,26 +447,58 @@ def circ_eventos():
     return out
 
 
+_TORNEOS_RESULTADO = None   # None: todavía no se bajó en esta corrida; True/False: cómo salió
+
+
+def scrape_torneos_fetemba():
+    """Próximos torneos de FETEMBA (/api/publico/torneos): nombre, fechas, sede, estado de la inscripción, cierre y arancel.
+    La lista es general (igual para todos los clubes): se baja una sola vez por corrida a <datos>/fetemba_torneos.json.
+    Devuelve False si FETEMBA no respondió (se conserva el archivo anterior)."""
+    global _TORNEOS_RESULTADO
+    if _TORNEOS_RESULTADO is not None:
+        return _TORNEOS_RESULTADO
+    _TORNEOS_RESULTADO = False
+    d = get(f"{FET}/api/publico/torneos", binary=False)
+    if not isinstance(d, list):
+        print("Próximos torneos de FETEMBA: no disponibles; se conservan los anteriores.")
+        return False
+    keep = ("id", "codigo", "nombre", "sede", "fecha_desde", "fecha_hasta", "apertura", "cierre", "arancel", "estado", "abierto")
+    torneos = [{k: t.get(k) for k in keep} for t in d if isinstance(t, dict) and not t.get("en_prueba")]
+    torneos.sort(key=lambda t: (t.get("fecha_desde") or "", t.get("id") or 0))
+    path = clubcfg.data_root() / "fetemba_torneos.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"updated": datetime.now(timezone.utc).isoformat(), "torneos": torneos}, ensure_ascii=False))
+    print(f"Próximos torneos de FETEMBA: {len(torneos)}")
+    _TORNEOS_RESULTADO = True
+    return True
+
+
 def scrape_circuito():
     """Grand Slam y Super Series de los jugadores federados. Solo vuelve a bajar todo si FETEMBA cargó
-    un torneo nuevo o más partidos de uno existente; los jugadores nuevos se bajan siempre."""
+    un torneo nuevo o más partidos de uno existente; los jugadores nuevos se bajan siempre.
+    También baja la lista de próximos torneos de FETEMBA. Devuelve False si algo no se pudo bajar."""
+    ok = scrape_torneos_fetemba()
     path = DATA / "fet_raw.json"
     fet = load_fet_raw()
     recs = list((fet.get("byTmt") or {}).values()) + list((fet.get("fetOnly") or {}).values())
     if not recs:
         print("Grand Slam y Super Series: primero hay que bajar los jugadores.")
-        return
+        return ok
     evs = circ_eventos()
     if evs is None:
         print("Grand Slam y Super Series: FETEMBA no respondió; se conservan los datos anteriores.")
-        return
+        return False
     prev = fet.get("circ_eventos") or {}
     cambios = sorted(k for k, n in evs.items() if prev.get(k) != n)
     todo = bool(cambios)
     pend = recs if todo else [r for r in recs if "circ" not in r]
+    ahora = datetime.now(timezone.utc).isoformat()
     if not pend:
+        # sin novedades: igual se deja constancia de cuándo se revisó (el sitio muestra esa fecha)
+        fet["circ_checked"] = ahora
+        path.write_text(json.dumps(fet, ensure_ascii=False))
         print("Grand Slam y Super Series: sin novedades en FETEMBA.")
-        return
+        return ok
     with ThreadPoolExecutor(4) as ex:
         res = list(ex.map(lambda r: fet_circuito(r["id"]), pend))
     err = 0
@@ -461,31 +509,62 @@ def scrape_circuito():
             r["circ"] = c
     if not err:
         fet["circ_eventos"] = evs
-    fet["circ_updated"] = datetime.now(timezone.utc).isoformat()
+    fet["circ_updated"] = ahora
+    if not err:
+        fet["circ_checked"] = ahora
     path.write_text(json.dumps(fet, ensure_ascii=False))
     print(f"Grand Slam y Super Series: {len(pend) - err} jugadores actualizados"
           + (f" (torneos nuevos o con más partidos: {', '.join(cambios)})" if todo else " (jugadores nuevos)")
           + (f", {err} con error (se reintenta la próxima vez)" if err else ""))
+    return ok and not err
+
+
+def run_club(cfg, partes):
+    """Corre las partes pedidas para un club. Devuelve False si alguna falló."""
+    configure(cfg)
+    ok = True
+    print(f"== {cfg['nombre']} ({cfg['slug']})")
+    # Cada parte sigue aunque otra falle (se guarda lo que se pueda); al final la corrida avisa si alguna no se pudo actualizar.
+    if "calendario" in partes:
+        if LIGAS:
+            try:
+                ok = scrape_calendar() is not False and ok
+            except Exception as e:  # noqa
+                print("Calendario: error", e, file=sys.stderr)
+                ok = False
+        else:
+            print("Calendario: el club no tiene ligas de TMT configuradas.")
+    if "jugadores" in partes:
+        if TMT_CLUB:
+            try:
+                ok = scrape_players() is not False and ok
+            except Exception as e:  # noqa
+                print("Jugadores:", e, file=sys.stderr)
+                ok = False
+        else:
+            print("Jugadores: el club no tiene código de TMT configurado.")
+    if "circuito" in partes:
+        try:
+            ok = scrape_circuito() is not False and ok
+        except Exception as e:  # noqa
+            print("Grand Slam y Super Series: error", e, file=sys.stderr)
+            ok = False
+    return ok
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Descarga datos del club SPIN desde TMT y FETEMBA.")
+    ap = argparse.ArgumentParser(description="Descarga los datos de los clubes desde TMT y FETEMBA.")
     ap.add_argument("partes", nargs="*", metavar="{calendario,jugadores,circuito}",
                     help="qué actualizar (por defecto, todo)")
+    clubcfg.add_club_arg(ap)
+    args = ap.parse_args()
     todas = {"calendario", "jugadores", "circuito"}
-    partes = set(ap.parse_args().partes) or todas
+    partes = set(args.partes) or todas
     if partes - todas:
         ap.error("opción desconocida: " + ", ".join(sorted(partes - todas)))
-    DATA.mkdir(exist_ok=True)
-    if "calendario" in partes:
-        try:
-            scrape_calendar()
-        except Exception as e:  # noqa
-            print("Calendario: error", e, file=sys.stderr)
-    if "jugadores" in partes:
-        scrape_players()
-    if "circuito" in partes:
-        scrape_circuito()
+    fallas = [cfg["slug"] for cfg in clubcfg.selected(args) if not run_club(cfg, partes)]
+    if fallas:
+        sys.exit("Fallaron: " + ", ".join(fallas))
 
 
 if __name__ == "__main__":
